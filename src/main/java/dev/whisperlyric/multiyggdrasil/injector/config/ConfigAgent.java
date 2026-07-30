@@ -26,22 +26,21 @@ public class ConfigAgent {
         // 尝试读取配置文件
         try {
             if (!Files.exists(configPath)) {
-                MultiYggdrasilInjector.log("INFO", "Config file not found, creating example config");
-                createExampleConfig(configPath);
-                return createDefaultConfig();
+                configRaw = loadFromClasspath();
+                createConfigFromClasspath(configPath);
+            } else {
+                configRaw = IniParser.parseRaw(configPath);
             }
 
-            configRaw = IniParser.parseRaw(configPath);
-
-            // 如果配置文件为空，使用默认配置
+            // 如果配置为空，使用默认配置
             if (configRaw.isEmpty()) {
                 MultiYggdrasilInjector.log("WARNING", "Config file is empty, using default config");
-                return createDefaultConfig();
+                return new YggdrasilConfig(new ArrayList<>());
             }
 
         } catch (IOException | IllegalArgumentException e) {
-            MultiYggdrasilInjector.log("WARNING", "Cannot load config: " + e.getMessage() + ", using default config");
-            return createDefaultConfig();
+            MultiYggdrasilInjector.log("WARNING", "Cannot load config: " + e.getMessage());
+            return new YggdrasilConfig(new ArrayList<>());
         }
 
         // 解析配置
@@ -62,8 +61,8 @@ public class ConfigAgent {
 
         // 如果没有解析到任何源，使用默认配置
         if (sources.isEmpty()) {
-            MultiYggdrasilInjector.log("WARNING", "No valid sources found, using default config");
-            return createDefaultConfig();
+            MultiYggdrasilInjector.log("WARNING", "No valid sources found");
+            return new YggdrasilConfig(new ArrayList<>());
         }
 
         MultiYggdrasilInjector.log("INFO", "Successfully loaded " + sources.size() + " sources from config");
@@ -71,65 +70,52 @@ public class ConfigAgent {
     }
 
     /**
-     * 创建默认配置
-     * @return 默认配置对象
+     * 从 classpath 资源加载配置
+     * @return 解析后的配置，如果无法加载则返回 null
      */
-    private static YggdrasilConfig createDefaultConfig() {
-        YggdrasilConfig defaultConfig = YggdrasilConfig.getDefault();
-        MultiYggdrasilInjector.log("INFO", "Using default config with " + defaultConfig.getSources().size() + " sources");
-        return defaultConfig;
-    }
-
-    /**
-     * 创建示例配置文件
-     * @param configPath 配置文件路径
-     */
-    private static void createExampleConfig(Path configPath) {
-        try {
-            // 创建父目录
-            Path parentDir = configPath.getParent();
-            if (parentDir != null && !Files.exists(parentDir)) {
-                Files.createDirectories(parentDir);
-                MultiYggdrasilInjector.log("INFO", "Created config directory: " + parentDir);
+    private static Map<String, Map<String, String>> loadFromClasspath() {
+        try (java.io.InputStream in = ConfigAgent.class.getResourceAsStream("/multi-yggdrasil.ini")) {
+            if (in == null) {
+                return null;
             }
-
-            // 写入示例配置
-            String exampleConfig = generateExampleConfig();
-            Files.write(configPath, exampleConfig.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            MultiYggdrasilInjector.log("INFO", "Created example config file: " + configPath);
-
+            // Read into string and parse with IniParser
+            byte[] bytes = readAllBytes(in);
+            String content = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            return IniParser.parseRaw(content);
         } catch (IOException e) {
-            MultiYggdrasilInjector.log("WARNING", "Failed to create example config file: " + e.getMessage());
+            MultiYggdrasilInjector.log("WARNING", "Failed to load config from classpath: " + e.getMessage());
+            return null;
         }
     }
 
     /**
-     * 生成示例配置内容
-     * @return 示例配置字符串
+     * 从 classpath 资源复制配置文件到文件系统
      */
-    private static String generateExampleConfig() {
-        return "# MultiYggdrasil Configuration File\n" +
-               "# This file was auto-generated with default example values\n" +
-               "\n" +
-               "# Mojang Official Source (highest priority)\n" +
-               "[MojangOfficial]\n" +
-               "type = OFFICIAL\n" +
-               "sessionHost = https://sessionserver.mojang.com\n" +
-               "servicesHost = https://api.minecraftservices.com\n" +
-               "profilesHost = https://api.mojang.com\n" +
-               "ordinal = 0\n" +
-               "\n" +
-               "# LittleSkin Source\n" +
-               "[LittleSkin]\n" +
-               "type = BLESSING_SKIN\n" +
-               "apiRoot = https://littleskin.cn/api/yggdrasil/\n" +
-               "ordinal = 1\n" +
-               "\n" +
-               "# ElyBy Source\n" +
-               "[ElyBy]\n" +
-               "type = BLESSING_SKIN\n" +
-               "apiRoot = https://account.ely.by/api/authlib-injector/\n" +
-               "ordinal = 2\n";
+    private static void createConfigFromClasspath(Path configPath) {
+        try (java.io.InputStream in = ConfigAgent.class.getResourceAsStream("/multi-yggdrasil.ini")) {
+            if (in == null) {
+                return;
+            }
+            Path parentDir = configPath.getParent();
+            if (parentDir != null && !Files.exists(parentDir)) {
+                Files.createDirectories(parentDir);
+            }
+            byte[] bytes = readAllBytes(in);
+            Files.write(configPath, bytes);
+            MultiYggdrasilInjector.log("INFO", "Copied config from classpath to: " + configPath);
+        } catch (IOException e) {
+            MultiYggdrasilInjector.log("WARNING", "Failed to copy config from classpath: " + e.getMessage());
+        }
+    }
+
+    private static byte[] readAllBytes(java.io.InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        byte[] tmp = new byte[4096];
+        int n;
+        while ((n = in.read(tmp)) > 0) {
+            buf.write(tmp, 0, n);
+        }
+        return buf.toByteArray();
     }
 
     /**

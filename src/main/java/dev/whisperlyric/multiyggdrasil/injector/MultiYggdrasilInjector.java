@@ -1,16 +1,33 @@
 package dev.whisperlyric.multiyggdrasil.injector;
 
-import dev.whisperlyric.multiyggdrasil.injector.config.YggdrasilConfig;
-import dev.whisperlyric.multiyggdrasil.injector.httpd.LocalHttpServer;
-
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.lang.instrument.Instrumentation;
+import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.List;
 import java.util.stream.Stream;
 
+import dev.whisperlyric.multiyggdrasil.injector.config.BaseYggdrasilSource;
+import dev.whisperlyric.multiyggdrasil.injector.config.YggdrasilConfig;
+import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryProfileFilter;
+import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryUUIDsFilter;
+import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceSessionFilter;
+import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceURLRedirector;
+import moe.yushi.authlibinjector.httpd.*;
+import moe.yushi.authlibinjector.transform.ClassTransformer;
+import moe.yushi.authlibinjector.transform.support.*;
+import moe.yushi.authlibinjector.util.KeyUtils;
+
 /**
- * MultiYggdrasil Injector 核心类
+ * MultiYggdrasil Injector — uses authlib-injector's battle-tested
+ * bytecode transformers and HTTP server, with multi-source Yggdrasil
+ * routing layered on top via custom URLFilters.
  */
 public final class MultiYggdrasilInjector {
     private MultiYggdrasilInjector() {}
@@ -18,14 +35,10 @@ public final class MultiYggdrasilInjector {
     private static boolean booted = false;
     private static Instrumentation instrumentation;
     private static boolean retransformSupported;
-    private static InjectorClassTransformer classTransformer;
-    private static LocalHttpServer httpServer;
+    private static ClassTransformer classTransformer;
+    private static URLProcessor urlProcessor;
 
-    /**
-     * 启动注入器
-     * @param inst Instrumentation 实例
-     */
-    public static synchronized void bootstrap(Instrumentation inst) throws InitializationException {
+    public static synchronized void bootstrap(Instrumentation inst) {
         if (booted) {
             log("INFO", "Already started, skipping");
             return;
@@ -38,41 +51,130 @@ public final class MultiYggdrasilInjector {
             log("WARNING", "Retransform is not supported");
         }
 
-        log("INFO", "MultiYggdrasil Injector starting...");
+        log("INFO", "MultiYggdrasil Injector starting with authlib-injector backend...");
 
-        // 加载配置文件
+        // Load MultiYggdrasil config
         YggdrasilConfig config = YggdrasilConfig.load();
-        log("INFO", "Loaded " + config.getSources().size() + " Yggdrasil sources");
+        List<BaseYggdrasilSource> sources = config.getSources();
+        log("INFO", "Successfully loaded " + sources.size() + " sources from config");
 
-        // 启动本地 HTTP 代理服务器
+        // Build the URLFilter chain:
+        // Our multi-source filters go FIRST (they check specific paths),
+        // then authlib-injector's original filters handle the rest.
+        List<URLFilter> filters = new ArrayList<>();
+
+        // 1. Multi-source session filter: hasJoined & join across all sources
+        filters.add(new MultiSourceSessionFilter(sources));
+
+        // 2. Multi-source profile query: query ALL sources, merge properties
+        filters.add(new MultiSourceQueryProfileFilter(sources));
+
+        // 3. Multi-source UUID query: query ALL sources, merge results
+        filters.add(new MultiSourceQueryUUIDsFilter(sources));
+
+        // 4. authlib-injector's AntiFeatures filter (MC telemetry, etc.)
+        filters.add(new AntiFeaturesFilter());
+
+        // 5. authlib-injector's ProfileKey filter (dummy certificates)
+        filters.add(new ProfileKeyFilter());
+
+        // 6. authlib-injector's Publickeys filter (returns keys for MC 1.21+)
+        filters.add(new PublickeysFilter());
+
+        // 7. Discovery filter (hardcoded Mojang discovery JSON, transformed locally)
+        filters.add(new DiscoveryFilter());
+
+        // Add Mojang public key to YggdrasilKeyTransformUnit so PublickeysFilter
+        // returns non-empty keys for MC 1.21's YggdrasilServicesKeyInfo
         try {
-            httpServer = new LocalHttpServer(config);
-            httpServer.start();
-        } catch (Exception e) {
-            log("ERROR", "Failed to start HTTP proxy server");
-            throw new InitializationException("Failed to start HTTP proxy server", e);
+            YggdrasilKeyTransformUnit.PUBLIC_KEYS.add(
+                KeyUtils.parseX509PublicKey(Base64.getDecoder().decode(MOJANG_PUBLIC_KEY)));
+        } catch (GeneralSecurityException e) {
+            log("WARNING", "Failed to parse Mojang public key: " + e.getMessage());
         }
 
-        // 设置系统属性，使 authlib 直接使用本地代理地址
-        // 这是 authlib-injector 的核心策略：在字节码转换之外，
-        // 通过系统属性确保 authlib 的所有 HTTP 请求都流向本地代理。
-        // 尤其关键的是 minecraft.api.services.host —— MC 1.21+ 的
-        // YggdrasilServicesKeyInfo 通过此属性获取 /publickeys 端点地址。
-        String proxyBase = httpServer.getBaseUrl();
-        System.setProperty("minecraft.api.session.host", proxyBase);
-        System.setProperty("minecraft.api.services.host", proxyBase);
-        log("INFO", "Set minecraft.api.session.host = " + proxyBase);
-        log("INFO", "Set minecraft.api.services.host = " + proxyBase);
+        // Create URL processor with our redirector (first source used for fallback)
+        MultiSourceURLRedirector redirector = new MultiSourceURLRedirector(sources.get(0));
+        urlProcessor = new URLProcessor(filters, redirector);
 
-        // 创建字节码转换器（将 authlib URL 替换为本地代理地址）
-        classTransformer = new InjectorClassTransformer(proxyBase);
+        // Build the ClassTransformer with authlib-injector's transform units
+        ClassTransformer transformer = new ClassTransformer();
+        transformer.setIgnores(new HashSet<>(Arrays.asList(getIgnoredPackages())));
+
+        // URL rewriting: redirect Mojang URLs to local HTTP proxy
+        transformer.units.add(new MainArgumentsTransformer());
+        transformer.units.add(new ConstantURLTransformUnit(urlProcessor));
+        transformer.units.add(new ConcatenateURLTransformUnit());
+        transformer.units.add(new CitizensTransformer());
+
+        // Skin whitelist — allow common skin texture hosts
+        SkinWhitelistTransformUnit.getWhitelistedDomains()
+                .addAll(config.getAllSkinDomains());
+
+        // Yggdrasil key patching (isSignatureValid → always true for recognized keys)
+        transformer.units.add(new YggdrasilKeyTransformUnit());
+
+        // Multi-platform support
+        transformer.units.add(new VelocityProfileKeyTransformUnit());
+        transformer.units.add(new BungeeCordProfileKeyTransformUnit());
+        // Account type transformer
+        MainArgumentsTransformer.getArgumentsListeners().add(new AccountTypeTransformer()::transform);
+
+        // Register as Java agent transformer
+        classTransformer = transformer;
         instrumentation.addTransformer(classTransformer, retransformSupported);
+
+        // Initialize authlib-injector workarounds
+        ProxyParameterWorkaround.init();
+        MC52974Workaround.init();
+        MC52974_1710Workaround.init();
+
+        // Bytecode rewriting by ConstantURLTransformUnit already redirects
+        // Mojang URLs to our proxy in the correct format (with domain prefix).
+        // Setting minecraft.api.*.host as Java system properties would override
+        // the rewritten URLs with bare proxy URLs that lack the domain prefix
+        // required by URLProcessor's LOCAL_URL_REGEX, causing 404 fallback.
+        int port = Integer.parseInt(getProxyPort());
+        log("INFO", "Proxy listening on 127.0.0.1:" + port);
 
         log("INFO", "MultiYggdrasil Injector initialized successfully");
     }
 
+    private static String getProxyPort() {
+        // Trigger NanoHTTPD start via a dummy transformURL call.
+        // sessionserver.mojang.com is handled by MultiSourceSessionFilter,
+        // so the result will be http://127.0.0.1:<PORT>/https/sessionserver.mojang.com/
+        String result = urlProcessor.transformURL("https://sessionserver.mojang.com/")
+                .orElse("http://127.0.0.1:0/");
+        // Parse port from the transformed URL
+        int portStart = result.indexOf(":", 7); // after "http://"
+        int portEnd = result.indexOf("/", portStart + 1);
+        return result.substring(portStart + 1, portEnd);
+    }
+
+    private static String[] getIgnoredPackages() {
+        // Merge authlib-injector's defaults with our own
+        return new String[] {
+            "moe.yushi.authlibinjector.",
+            "dev.whisperlyric.multiyggdrasil.injector.",
+            "java.",
+            "javax.",
+            "jdk.",
+            "com.sun.",
+            "sun.",
+            "net.java.",
+        };
+    }
+
+    // Mojang public key (Base64-encoded DER)
+    private static final String MOJANG_PUBLIC_KEY =
+        "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDDp2hLyNY39Xf5jFYf" +
+        "ENH1W3A1gjf3c6iJ/trSVrMVyQiyOdu8JKxHybVKk52am0ArQp+vQaU" +
+        "2lYQxsBjIUQAPmwFlNdGy1L8eOsd8YZvNpDLI/NQs1uVM+0vIQFXeU+" +
+        "gNq1ILi0Bs33o4BIIoGASfTrqo2uSKULP+4+RHPFxaIwIDAQAB";
+
     /**
-     * 重新转换所有已加载的类
+     * Re-transforms all loaded classes to apply bytecode patches.
      */
     public static void retransformAllClasses() {
         if (!retransformSupported) {
@@ -97,17 +199,11 @@ public final class MultiYggdrasilInjector {
         log("INFO", "Retransformed " + classes.length + " classes in " + (t1 - t0) + "ms");
     }
 
-    /**
-     * 检查是否可以重新转换该类
-     * @param clazz 类
-     * @return 是否可以转换
-     */
     private static boolean canRetransformClass(Class<?> clazz) {
         if (!instrumentation.isModifiableClass(clazz)) {
             return false;
         }
         String name = clazz.getName();
-        // 跳过一些不应该转换的包
         for (String prefix : getIgnoredPackages()) {
             if (name.startsWith(prefix)) {
                 return false;
@@ -116,28 +212,10 @@ public final class MultiYggdrasilInjector {
         return true;
     }
 
-    /**
-     * 获取忽略的包列表
-     * @return 包名前缀列表
-     */
-    private static String[] getIgnoredPackages() {
-        return new String[] {
-            "java.",
-            "javax.",
-            "sun.",
-            "com.sun.",
-            "org.objectweb.asm.",
-            "dev.whisperlyric.multiyggdrasil.injector."
-        };
-    }
+    // ---- Logging ----
 
     private static PrintWriter logWriter;
 
-    /**
-     * 日志方法
-     * @param level 级别
-     * @param message 消息
-     */
     public static synchronized void log(String level, String message) {
         String line = "[MultiYggdrasilInjector] [" + level + "] " + message;
         System.err.println(line);
@@ -150,18 +228,41 @@ public final class MultiYggdrasilInjector {
         }
     }
 
-    /**
-     * 关闭资源（日志写入器、HTTP 服务器）。
-     * 通过 JVM shutdown hook 自动调用。
-     */
     static {
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            if (httpServer != null) {
-                try {
-                    httpServer.stop();
-                } catch (Exception ignored) {
+        // Redirect System.err to also capture authlib-injector's log output
+        // into our log file. Our own messages are handled by log() directly,
+        // so we skip lines that already have our prefix.
+        final PrintStream originalStderr = System.err;
+
+        System.setErr(new PrintStream(new java.io.OutputStream() {
+            private final StringBuilder lineBuffer = new StringBuilder();
+
+            @Override
+            public void write(int b) {
+                originalStderr.write(b);
+                if (b == '\n') {
+                    String line = lineBuffer.toString();
+                    lineBuffer.setLength(0);
+                    if (!line.contains("[MultiYggdrasilInjector]")) {
+                        try {
+                            if (logWriter != null) {
+                                logWriter.println(line);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                } else if (b != '\r') {
+                    lineBuffer.append((char) b);
                 }
             }
+
+            @Override
+            public void flush() {
+                originalStderr.flush();
+            }
+        }, true));
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (logWriter != null) {
                 try {
                     logWriter.flush();
@@ -172,11 +273,7 @@ public final class MultiYggdrasilInjector {
         }, "MultiYggdrasil-Shutdown"));
     }
 
-    /**
-     * 获取类转换器
-     * @return 类转换器
-     */
-    public static InjectorClassTransformer getClassTransformer() {
+    public static ClassTransformer getClassTransformer() {
         return classTransformer;
     }
 }

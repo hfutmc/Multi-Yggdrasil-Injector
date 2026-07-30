@@ -9,6 +9,7 @@ repositories {
 
 dependencies {
     implementation 'org.ow2.asm:asm:9.6'
+    implementation files('libs/authlib-injector-1.2.8.jar')
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
 }
 
@@ -26,7 +27,10 @@ jar {
 shadowJar {
     archiveClassifier = ''
     relocate 'org.objectweb.asm', 'dev.whisperlyric.multiyggdrasil.shaded.asm'
+    // authlib-injector uses internal packages so we don't relocate them
+    // to keep URL references in bytecode matching
     mergeServiceFiles()
+    exclude 'META-INF/maven/**'
     manifest {
         attributes (
             'Premain-Class': 'dev.whisperlyric.multiyggdrasil.injector.Premain',

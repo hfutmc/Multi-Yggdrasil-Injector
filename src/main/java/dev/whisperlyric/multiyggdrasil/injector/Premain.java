@@ -14,11 +14,12 @@ public final class Premain {
      * @param instrumentation 字节码转换工具
      */
     public static void premain(String arg, Instrumentation instrumentation) {
+        // Prevent authlib-injector from creating its own authlib-injector.log
+        // Must be set BEFORE any authlib-injector class is loaded
+        System.setProperty("authlibinjector.noLogFile", "true");
+
         try {
             initInjector(arg, instrumentation, false);
-        } catch (InitializationException e) {
-            log("ERROR", "A known exception has occurred", e);
-            System.exit(1);
         } catch (Throwable e) {
             log("ERROR", "An exception has occurred, exiting", e);
             System.exit(1);
@@ -34,8 +35,6 @@ public final class Premain {
         try {
             log("INFO", "Launched from agentmain");
             initInjector(arg, instrumentation, true);
-        } catch (InitializationException e) {
-            log("DEBUG", "A known exception has occurred", e);
         } catch (Throwable e) {
             log("ERROR", "An exception has occurred", e);
         }
@@ -47,8 +46,7 @@ public final class Premain {
      * @param instrumentation 字节码转换工具
      * @param retransform 是否重新转换已加载的类
      */
-    private static void initInjector(String arg, Instrumentation instrumentation, boolean retransform)
-            throws InitializationException {
+    private static void initInjector(String arg, Instrumentation instrumentation, boolean retransform) {
         MultiYggdrasilInjector.bootstrap(instrumentation);
 
         if (retransform) {

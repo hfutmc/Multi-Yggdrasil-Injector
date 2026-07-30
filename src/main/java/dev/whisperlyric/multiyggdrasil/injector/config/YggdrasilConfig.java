@@ -23,6 +23,27 @@ public class YggdrasilConfig {
         return sources;
     }
 
+    /**
+     * Collect skin texture domains from all sources.
+     */
+    public java.util.Set<String> getAllSkinDomains() {
+        java.util.Set<String> domains = new java.util.LinkedHashSet<>();
+        domains.add("textures.minecraft.net");
+        domains.add(".minecraft.net");
+        for (BaseYggdrasilSource source : sources) {
+            if (source instanceof BlessingSkinYggdrasilSource) {
+                String apiRoot = ((BlessingSkinYggdrasilSource) source).getApiRoot();
+                // Extract host from apiRoot for skin domain whitelist
+                try {
+                    java.net.URL url = new java.net.URL(apiRoot);
+                    domains.add(url.getHost());
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return domains;
+    }
+
     public static YggdrasilConfig load() {
         return ConfigAgent.parse(CONFIG_PATH);
     }
