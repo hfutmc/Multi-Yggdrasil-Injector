@@ -30,25 +30,23 @@ public class TextureDomainTransformer implements TransformUnit {
     public Optional<ClassVisitor> transform(ClassLoader classLoader, String className,
                                              byte[] originalClass, ClassVisitor writer) {
         if (YGG_SESSION.equals(className)) {
-            return Optional.of(new DomainPatcher(ASM9, writer, className, false));
+            return Optional.of(new DomainPatcher(ASM9, writer, className));
         }
         if (DISCOVERY.equals(className) || TEXTURE_CHECKER.equals(className)) {
             // MinecraftServicesDiscoveryService's isAllowedTextureDomain is static;
             // TextureUrlChecker's isAllowedTextureDomain is also static
-            return Optional.of(new DomainPatcher(ASM9, writer, className, true));
+            return Optional.of(new DomainPatcher(ASM9, writer, className));
         }
         return Optional.empty();
     }
 
     private static class DomainPatcher extends ClassVisitor {
         private final String className;
-        private final boolean isStatic;
         boolean modified;
 
-        DomainPatcher(int api, ClassVisitor cv, String className, boolean isStatic) {
+        DomainPatcher(int api, ClassVisitor cv, String className) {
             super(api, cv);
             this.className = className;
-            this.isStatic = isStatic;
         }
 
         @Override

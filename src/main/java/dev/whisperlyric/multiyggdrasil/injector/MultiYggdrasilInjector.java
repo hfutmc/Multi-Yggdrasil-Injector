@@ -53,8 +53,19 @@ public final class MultiYggdrasilInjector {
             throw new InitializationException("Failed to start HTTP proxy server", e);
         }
 
+        // 设置系统属性，使 authlib 直接使用本地代理地址
+        // 这是 authlib-injector 的核心策略：在字节码转换之外，
+        // 通过系统属性确保 authlib 的所有 HTTP 请求都流向本地代理。
+        // 尤其关键的是 minecraft.api.services.host —— MC 1.21+ 的
+        // YggdrasilServicesKeyInfo 通过此属性获取 /publickeys 端点地址。
+        String proxyBase = httpServer.getBaseUrl();
+        System.setProperty("minecraft.api.session.host", proxyBase);
+        System.setProperty("minecraft.api.services.host", proxyBase);
+        log("INFO", "Set minecraft.api.session.host = " + proxyBase);
+        log("INFO", "Set minecraft.api.services.host = " + proxyBase);
+
         // 创建字节码转换器（将 authlib URL 替换为本地代理地址）
-        classTransformer = new InjectorClassTransformer(httpServer.getBaseUrl());
+        classTransformer = new InjectorClassTransformer(proxyBase);
         instrumentation.addTransformer(classTransformer, retransformSupported);
 
         log("INFO", "MultiYggdrasil Injector initialized successfully");
@@ -127,7 +138,7 @@ public final class MultiYggdrasilInjector {
      * @param level 级别
      * @param message 消息
      */
-    public static void log(String level, String message) {
+    public static synchronized void log(String level, String message) {
         String line = "[MultiYggdrasilInjector] [" + level + "] " + message;
         System.err.println(line);
         try {
@@ -137,6 +148,28 @@ public final class MultiYggdrasilInjector {
             logWriter.println(line);
         } catch (IOException ignored) {
         }
+    }
+
+    /**
+     * 关闭资源（日志写入器、HTTP 服务器）。
+     * 通过 JVM shutdown hook 自动调用。
+     */
+    static {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (httpServer != null) {
+                try {
+                    httpServer.stop();
+                } catch (Exception ignored) {
+                }
+            }
+            if (logWriter != null) {
+                try {
+                    logWriter.flush();
+                    logWriter.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }, "MultiYggdrasil-Shutdown"));
     }
 
     /**

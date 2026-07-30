@@ -9,6 +9,12 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -34,6 +40,26 @@ public class YggdrasilProxyHandler implements HttpHandler {
 
     private static final int CONNECT_TIMEOUT = 5000;
     private static final int READ_TIMEOUT = 15000;
+
+    // Mojang public key (DER, Base64) — required by MC 1.21+ YggdrasilServicesKeyInfo
+    private static final String MOJANG_PUBLIC_KEY_B64 =
+        "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA"
+        + "ylB4B6m5lz7jwrcFz6Fd/fnfUhcvlxsTSn5kIK/2aGG1"
+        + "C3kMy4VjhwlxF6BFUSnfxhNswPjh3ZitkBxEAFY25uzk"
+        + "JFRwHwVA9mdwjashXILtR6OqdLXXFVyUPIURLOSWqGNB"
+        + "tb08EN5fMnG8iFLgEJIBMxs9BvF3s3/FhuHyPKiVTZmX"
+        + "Y0WY4ZyYqvoKR+XjaTRPPvBsDa4WI2u1zxXMeHlodT3l"
+        + "nCzVvyOYBLXL6CJgByuOxccJ8hnXfF9yY4F0aeL080Jz"
+        + "/3+EBNG8RO4ByhtBf4Ny8NQ6stWsjfeUIvH7bU/4zCYc"
+        + "YOq4WrInXHqS8qruDmIl7P5XXGcabuzQstPf/h2CRAUp"
+        + "P/PlHXcMlvewjmGU6MfDK+lifScNYwjPxRo4nKTGFZf/"
+        + "0aqHCh/EAsQyLKrOIYRE0lDG3bzBh8ogIMLAugsAfBb6"
+        + "M3mqCqKaTMAf/VAjh5FFJnjS+7bE+bZEV0qwax1CEoPP"
+        + "JL1fIQjOS8zj086gjpGRCtSy9+bTPTfTR/SJ+VUB5G2I"
+        + "eCItkNHpJX2ygojFZ9n5Fnj7R9ZnOM+L8nyIjPu3aePv"
+        + "tcrXlyLhH/hvOfIOjPxOlqW+O5QwSFP4OEcyLAUgDdUg"
+        + "yW36Z5mB285uKW/ighzZsOTevVUG2QwDItObIV6i8RCx"
+        + "FbN2oDHyPaO5j1tTaBNyVt8CAwEAAQ==";
 
     public YggdrasilProxyHandler(YggdrasilConfig config) {
         this.sources = config.getSources();
@@ -62,13 +88,26 @@ public class YggdrasilProxyHandler implements HttpHandler {
 
         try {
             if (path.equals("/publickeys")) {
-                // MC 1.21+ key fetching — return empty key set to skip signature verification
+                // MC 1.21+ key fetching — return Mojang public key (matching authlib-injector)
+                // Key must be non-empty; empty arrays can break YggdrasilServicesKeyInfo init.
                 code = 200;
-                respBody = "{\"profilePropertyKeys\":[],\"playerCertificateKeys\":[]}".getBytes(StandardCharsets.UTF_8);
+                respBody = ("{\"profilePropertyKeys\":[{\"publicKey\":\"" + MOJANG_PUBLIC_KEY_B64
+                    + "\"}],\"playerCertificateKeys\":[{\"publicKey\":\"" + MOJANG_PUBLIC_KEY_B64 + "\"}]}")
+                    .getBytes(StandardCharsets.UTF_8);
                 respHeaders = Collections.emptyMap();
             } else if (path.startsWith("/session/minecraft/profile/")) {
-                // fetchProfile: first valid wins
+                // fetchProfile: first valid wins, rebuild to normalize response
                 Result r = fetchProfile(path, query);
+                if (r.body != null && r.isSuccess()) {
+                    ResponseRebuilder.ProfileData profile =
+                        ResponseRebuilder.parseProfile(r.body);
+                    if (profile != null && profile.isValid()) {
+                        byte[] rebuilt = ResponseRebuilder.buildProfileResponse(profile);
+                        MultiYggdrasilInjector.log("INFO",
+                            "  fetchProfile rebuilt (" + r.body.length + " -> " + rebuilt.length + " bytes)");
+                        r = new Result(r.code, rebuilt, r.headers);
+                    }
+                }
                 code = r.code;
                 respBody = r.body;
                 respHeaders = r.headers;
@@ -85,21 +124,31 @@ public class YggdrasilProxyHandler implements HttpHandler {
                 String forwardPath = path.equals("/minecraft/hasJoined")
                     ? "/session/minecraft/hasJoined" : path;
                 Result r = hasJoined(forwardPath, query);
-                // MC 1.21+ expects "profileActions" field
+                // Upstream returns {"id","name","properties"} but MC 1.21+
+                // HasJoinedMinecraftServerResponse codec is "id;properties;profileActions".
+                // DFU strict parsing: unknown fields (name) → error, missing fields → error.
+                // Fix: strip "name" field + inject "profileActions":[] — both required.
                 if (r.body != null && r.isSuccess()) {
                     String rawBody = new String(r.body, StandardCharsets.UTF_8);
                     MultiYggdrasilInjector.log("INFO",
-                        "  hasJoined raw body (" + r.body.length + " bytes): " +
-                        (rawBody.length() > 800
-                            ? rawBody.substring(0, 800) + "..."
-                            : rawBody));
-                    r = transformHasJoinedResponse(r);
-                    String injectedBody = new String(r.body, StandardCharsets.UTF_8);
-                    MultiYggdrasilInjector.log("INFO",
-                        "  hasJoined after inject (" + r.body.length + " bytes): " +
-                        (injectedBody.length() > 800
-                            ? injectedBody.substring(0, 800) + "..."
-                            : injectedBody));
+                        "  hasJoined raw (" + r.body.length + " bytes): " +
+                        (rawBody.length() > 800 ? rawBody.substring(0, 800) + "..." : rawBody));
+                    // Remove the "name":"..." field (incl. comma before or after)
+                    // Pattern: either "name":"...", or ,"name":"..."
+                    String stripped = rawBody.replaceFirst(
+                        "(,\\s*)?\"name\"\\s*:\\s*\"[^\"]*\"\\s*,?\\s*", "");
+                    // Insert profileActions before the closing }
+                    int lastBrace = stripped.lastIndexOf('}');
+                    if (lastBrace > 0) {
+                        String modified = stripped.substring(0, lastBrace)
+                            + ",\"profileActions\":[]}";
+                        byte[] modifiedBytes = modified.getBytes(StandardCharsets.UTF_8);
+                        String mStr = new String(modifiedBytes, StandardCharsets.UTF_8);
+                        MultiYggdrasilInjector.log("INFO",
+                            "  hasJoined modified (" + modifiedBytes.length + " bytes): " +
+                            (mStr.length() > 800 ? mStr.substring(0, 800) + "..." : mStr));
+                        r = new Result(r.code, modifiedBytes, r.headers);
+                    }
                 }
                 code = r.code;
                 respBody = r.body;
@@ -110,6 +159,27 @@ public class YggdrasilProxyHandler implements HttpHandler {
                 code = r.code;
                 respBody = r.body;
                 respHeaders = r.headers;
+            } else if (path.equals("/player/certificates") && method.equals("POST")) {
+                // MC 1.19+ chat signing — return dummy key pair
+                code = 200;
+                respBody = makeCertificatesResponse().getBytes(StandardCharsets.UTF_8);
+                respHeaders = Collections.emptyMap();
+            } else if (path.equals("/privileges") && method.equals("GET")) {
+                code = 200;
+                respBody = RESP_PRIVILEGES;
+                respHeaders = Collections.emptyMap();
+            } else if (path.equals("/player/attributes") && method.equals("GET")) {
+                code = 200;
+                respBody = RESP_PLAYER_ATTRIBUTES;
+                respHeaders = Collections.emptyMap();
+            } else if (path.equals("/privacy/blocklist") && method.equals("GET")) {
+                code = 200;
+                respBody = RESP_PRIVACY_BLOCKLIST;
+                respHeaders = Collections.emptyMap();
+            } else if (path.equals("/blockedservers") && method.equals("GET")) {
+                code = 404;
+                respBody = null;
+                respHeaders = Collections.emptyMap();
             } else {
                 // other endpoints: first valid wins, use services root
                 Result r = firstValid(BaseYggdrasilSource::getServicesRoot, path, query, method, body);
@@ -172,29 +242,6 @@ public class YggdrasilProxyHandler implements HttpHandler {
                 BaseYggdrasilSource::getSessionRoot,
             path, query, "GET", null
         );
-    }
-
-    /**
-     * MC 1.21+ HasJoinedMinecraftServerResponse codec expects
-     * {"id","properties","profileActions"} — it does NOT have a "name" field.
-     * Old Yggdrasil responses include "name" which may confuse strict codec parsing.
-     * Strip "name" and inject empty "profileActions".
-     */
-    private static Result transformHasJoinedResponse(Result r) {
-        String body = new String(r.body, StandardCharsets.UTF_8).trim();
-
-        // Remove the "name":"..." field from old Yggdrasil responses
-        // Pattern: {"id":"...","name":"username","properties":...}
-        // Remove the ,"name":"username" part (includes preceding comma)
-        body = body.replaceFirst(",\"name\":\"[^\"]*\"", "");
-
-        if (!body.contains("\"profileActions\"")) {
-            int close = body.lastIndexOf('}');
-            if (close > 0) {
-                body = body.substring(0, close) + ",\"profileActions\":[]}";
-            }
-        }
-        return new Result(r.code, body.getBytes(StandardCharsets.UTF_8), r.headers);
     }
 
     /**
@@ -370,6 +417,62 @@ public class YggdrasilProxyHandler implements HttpHandler {
         }
         sb.append("]");
         return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    // ---------- static canned responses (anti-features) ----------
+
+    private static final byte[] RESP_PRIVILEGES =
+        ("{\"privileges\":{\"onlineChat\":{\"enabled\":true},\"multiplayerServer\":{\"enabled\":true},"
+        + "\"multiplayerRealms\":{\"enabled\":true},\"telemetry\":{\"enabled\":false}}}")
+        .getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] RESP_PLAYER_ATTRIBUTES =
+        ("{\"privileges\":{\"multiplayerRealms\":{\"enabled\":true},\"multiplayerServer\":{\"enabled\":true},"
+        + "\"onlineChat\":{\"enabled\":true},\"telemetry\":{\"enabled\":false}},"
+        + "\"profanityFilterPreferences\":{\"profanityFilterOn\":false}}")
+        .getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] RESP_PRIVACY_BLOCKLIST =
+        "{\"blockedProfiles\":[]}".getBytes(StandardCharsets.UTF_8);
+
+    /**
+     * Generates a dummy RSA key-pair response for /player/certificates,
+     * disabling MC 1.19+ player chat signing. Implementation mirrors
+     * authlib-injector's ProfileKeyFilter.
+     */
+    private static String makeCertificatesResponse() {
+        KeyPairGenerator generator;
+        try {
+            generator = KeyPairGenerator.getInstance("RSA");
+        } catch (NoSuchAlgorithmException e) {
+            throw new RuntimeException(e);
+        }
+        generator.initialize(2048);
+        KeyPair keyPair = generator.generateKeyPair();
+
+        java.util.Base64.Encoder base64 = java.util.Base64.getMimeEncoder(76, "\n".getBytes(StandardCharsets.UTF_8));
+        String publicKeyPEM = "-----BEGIN RSA PUBLIC KEY-----\n"
+            + base64.encodeToString(keyPair.getPublic().getEncoded())
+            + "\n-----END RSA PUBLIC KEY-----\n";
+        String privateKeyPEM = "-----BEGIN RSA PRIVATE KEY-----\n"
+            + base64.encodeToString(keyPair.getPrivate().getEncoded())
+            + "\n-----END RSA PRIVATE KEY-----\n";
+
+        Instant now = Instant.now();
+        Instant expiresAt = now.plus(48, ChronoUnit.HOURS);
+        Instant refreshedAfter = now.plus(36, ChronoUnit.HOURS);
+
+        return "{\"keyPair\":{\"privateKey\":\"" + escapeJson(privateKeyPEM)
+            + "\",\"publicKey\":\"" + escapeJson(publicKeyPEM)
+            + "\"},\"publicKeySignature\":\"AA==\",\"publicKeySignatureV2\":\"AA==\","
+            + "\"expiresAt\":\"" + DateTimeFormatter.ISO_INSTANT.format(expiresAt)
+            + "\",\"refreshedAfter\":\"" + DateTimeFormatter.ISO_INSTANT.format(refreshedAfter)
+            + "\"}";
+    }
+
+    private static String escapeJson(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r");
     }
 
     // ---------- result wrapper ----------
