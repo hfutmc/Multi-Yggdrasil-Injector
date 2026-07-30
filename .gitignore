@@ -20,7 +20,3 @@ Thumbs.db
 
 # Logs
 *.log
-
-# Config (keep example)
-config/
-!config/multi-yggdrasil.ini.example
