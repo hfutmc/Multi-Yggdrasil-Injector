@@ -30,6 +30,11 @@ public final class MineSkinRestorer {
     // Cache: skinImageUrl → Result
     private static final Map<String, Result> CACHE = new ConcurrentHashMap<>();
 
+    // Fail-fast: if MineSkin API is unreachable, skip all subsequent requests
+    private static volatile boolean apiUnreachable = false;
+    private static volatile long lastUnreachableTime = 0;
+    private static final long UNREACHABLE_COOLDOWN = 300_000; // 5 minutes
+
     private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(2,
             r -> {
                 Thread t = new Thread(r, "MineSkin-Restorer");
@@ -79,10 +84,21 @@ public final class MineSkinRestorer {
             return CompletableFuture.completedFuture(cached);
         }
 
+        // Fail-fast: skip if API was recently unreachable
+        if (apiUnreachable) {
+            if (System.currentTimeMillis() - lastUnreachableTime < UNREACHABLE_COOLDOWN) {
+                return CompletableFuture.completedFuture(null);
+            }
+            // Cooldown expired, allow retry
+            apiUnreachable = false;
+        }
+
         return CompletableFuture.supplyAsync(() -> {
             try {
                 return doRestore(skinImageUrl);
             } catch (Exception e) {
+                apiUnreachable = true;
+                lastUnreachableTime = System.currentTimeMillis();
                 MultiYggdrasilInjector.log("WARNING",
                         "MineSkin restore failed for " + skinImageUrl + ": " + e.getMessage());
                 return null;
@@ -99,8 +115,8 @@ public final class MineSkinRestorer {
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");
         conn.setRequestProperty("User-Agent", "MultiYggdrasilInjector/1.0");
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(30000);
+        conn.setConnectTimeout(3000);
+        conn.setReadTimeout(8000);
 
         try (OutputStream os = conn.getOutputStream()) {
             os.write(reqBytes);

@@ -17,7 +17,6 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
-import java.util.stream.Stream;
 
 import dev.whisperlyric.multiyggdrasil.injector.config.BaseYggdrasilSource;
 import dev.whisperlyric.multiyggdrasil.injector.config.YggdrasilConfig;
@@ -267,52 +266,43 @@ public final class MultiYggdrasilInjector {
         "2lYQxsBjIUQAPmwFlNdGy1L8eOsd8YZvNpDLI/NQs1uVM+0vIQFXeU+" +
         "gNq1ILi0Bs33o4BIIoGASfTrqo2uSKULP+4+RHPFxaIwIDAQAB";
 
-    /**
-     * Re-transforms all loaded classes to apply bytecode patches.
-     */
-    public static void retransformAllClasses() {
-        if (!retransformSupported) {
-            return;
-        }
-        log("INFO", "Attempt to retransform all classes");
-        long t0 = System.currentTimeMillis();
-
-        Class<?>[] classes = Stream.of(instrumentation.getAllLoadedClasses())
-                .filter(MultiYggdrasilInjector::canRetransformClass)
-                .toArray(Class[]::new);
-        if (classes.length > 0) {
-            try {
-                instrumentation.retransformClasses(classes);
-            } catch (Throwable e) {
-                log("WARNING", "Failed to retransform: " + e.getMessage());
-                return;
-            }
-        }
-
-        long t1 = System.currentTimeMillis();
-        log("INFO", "Retransformed " + classes.length + " classes in " + (t1 - t0) + "ms");
-    }
-
-    private static boolean canRetransformClass(Class<?> clazz) {
-        if (!instrumentation.isModifiableClass(clazz)) {
-            return false;
-        }
-        String name = clazz.getName();
-        for (String prefix : getIgnoredPackages()) {
-            if (name.startsWith(prefix)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     // ---- Logging ----
 
     private static PrintWriter logWriter;
 
+    /**
+     * Set a custom log consumer to replace {@code System.err} output.
+     * If set, log messages are routed here instead of stderr.
+     * File output is unaffected.
+     */
+    public static synchronized void setCustomLogHandler(java.util.function.Consumer<String> handler) {
+        customLogHandler = handler;
+    }
+
+    private static java.util.function.Consumer<String> customLogHandler;
+
+    /**
+     * Mark that we're running inside Velocity. When true, hasJoined responses
+     * preserve the "name" field that Velocity needs. In standalone mode,
+     * "name" is stripped for MC 1.21+ client compatibility.
+     */
+    public static synchronized void setVelocityMode(boolean v) {
+        velocityMode = v;
+    }
+
+    public static synchronized boolean isVelocityMode() {
+        return velocityMode;
+    }
+
+    private static boolean velocityMode = false;
+
     public static synchronized void log(String level, String message) {
         String line = "[MultiYggdrasilInjector] [" + level + "] " + message;
-        System.err.println(line);
+        if (customLogHandler != null) {
+            customLogHandler.accept(line);
+        } else {
+            System.err.println(line);
+        }
         try {
             if (logWriter == null) {
                 logWriter = new PrintWriter(new FileWriter("MultiYggdrasilInjector.log", true), true);
@@ -367,7 +357,4 @@ public final class MultiYggdrasilInjector {
         }, "MultiYggdrasil-Shutdown"));
     }
 
-    public static ClassTransformer getClassTransformer() {
-        return classTransformer;
-    }
 }

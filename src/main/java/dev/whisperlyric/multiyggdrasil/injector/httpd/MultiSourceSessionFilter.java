@@ -161,14 +161,17 @@ public class MultiSourceSessionFilter implements URLFilter {
     /**
      * Injects "profileActions":[] into the hasJoined response for MC 1.21+ compatibility.
      * MC 1.21's HasJoinedMinecraftServerResponse codec requires this field.
-     * Also strips the top-level "name" field (player username) which MC 1.21 doesn't expect,
-     * but preserves "name" fields inside property objects (e.g. "name":"textures").
+     * 
+     * In standalone mode, the top-level "name" field is stripped — MC 1.21+
+     * clients don't expect it at the profile level. In Velocity mode, "name"
+     * is preserved because Velocity needs it to map the GameProfile to the
+     * player connection.
      */
     static String injectProfileActions(String json) {
-        // Remove only the top-level "name":"xxx", between "id":"..." and "properties":
-        // {"id":"uuid","name":"username","properties":[...]}  →  {"id":"uuid","properties":[...]}
-        json = json.replaceFirst("(\"id\":\"[^\"]+\"),\"name\":\"[^\"]*\",", "$1,");
-
+        // In standalone (non-Velocity) mode, strip "name" for MC 1.21+ clients
+        if (!MultiYggdrasilInjector.isVelocityMode()) {
+            json = json.replaceFirst("(\"id\":\"[^\"]+\"),\"name\":\"[^\"]*\",", "$1,");
+        }
         // Inject profileActions before the closing brace
         if (json.endsWith("}")) {
             json = json.substring(0, json.length() - 1) + ",\"profileActions\":[]}";
@@ -240,20 +243,25 @@ public class MultiSourceSessionFilter implements URLFilter {
                 MultiYggdrasilInjector.log("INFO",
                         "Restoring non-Mojang skin via MineSkin: " + skinUrl);
 
-                // Call MineSkin API (synchronous, blocks for ~1-5s)
+                // Call MineSkin API (synchronous, blocks briefly)
                 MineSkinRestorer.Result result;
                 try {
-                    result = MineSkinRestorer.restore(skinUrl).get(30, java.util.concurrent.TimeUnit.SECONDS);
+                    result = MineSkinRestorer.restore(skinUrl).get(8, java.util.concurrent.TimeUnit.SECONDS);
                 } catch (java.util.concurrent.TimeoutException e) {
                     MultiYggdrasilInjector.log("WARNING",
                             "MineSkin restore timed out for: " + skinUrl);
-                    continue;
+                    // Remove textures so login isn't blocked
+                    properties.remove(prop);
+                    return root.toJSONString();
                 }
 
                 if (result == null) {
                     MultiYggdrasilInjector.log("WARNING",
                             "MineSkin restore returned null for: " + skinUrl);
-                    continue;
+                    // Remove textures entirely so the player can at least log in
+                    // without a skin, rather than getting stuck with a non-Mojang URL
+                    properties.remove(prop);
+                    return root.toJSONString();
                 }
 
                 // Replace the textures property with the Mojang-signed version

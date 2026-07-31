@@ -6,7 +6,8 @@
 
 - 支持多个 Yggdrasil 认证源（官方、BlessingSkin 皮肤站等）
 - 跨源皮肤可见：通过 MineSkin API 自动转换非 Mojang 皮肤为官方 CDN URL
-- 双模式部署：Java Agent（独立服）或 Velocity Plugin（代理端）
+- 双模式部署：Java Agent（独立服 / Velocity）或 Velocity 辅助插件
+- 同一 jar 既是 agent 也是 plugin
 - 优先级排序机制（ordinal 越小越优先）
 - 自动生成示例配置文件
 
@@ -79,7 +80,16 @@ java -javaagent:MultiYggdrasilInjector-1.0.2.jar -jar server.jar nogui
 
 **Velocity 代理：**
 
-将 jar 放入 Velocity 的 `plugins/` 目录，启动时自动加载。配置文件放在 `plugins/multi-yggdrasil/config.yml`（首次运行自动生成）。
+**必须同时使用 javaagent 和 plugin**。同一 jar 两种用途：
+
+1. 将 jar 放入 Velocity 的 `plugins/` 目录（配置管理 + 日志集成）
+2. 在 Velocity 启动参数中添加 `-javaagent`（字节码转换 + 多源认证）
+
+```bash
+java -javaagent:plugins/MultiYggdrasilInjector-1.0.2.jar -jar velocity.jar
+```
+
+配置文件放在 Velocity 根目录的 `config/multi-yggdrasil.ini`（首次运行自动生成）。
 
 子服需设为 `online-mode=false`。
 
