@@ -33,7 +33,7 @@ public class ConfigAgent {
             }
 
             // 如果配置为空，使用默认配置
-            if (configRaw.isEmpty()) {
+            if (configRaw != null && configRaw.isEmpty()) {
                 MultiYggdrasilInjector.log("WARNING", "Config file is empty, using default config");
                 return new YggdrasilConfig(new ArrayList<>());
             }
@@ -45,17 +45,19 @@ public class ConfigAgent {
 
         // 解析配置
         List<BaseYggdrasilSource> sources = new ArrayList<>();
-        for (Map.Entry<String, Map<String, String>> entry : configRaw.entrySet()) {
-            String name = entry.getKey();
-            Map<String, String> config = entry.getValue();
+        if (configRaw != null) {
+            for (Map.Entry<String, Map<String, String>> entry : configRaw.entrySet()) {
+                String name = entry.getKey();
+                Map<String, String> config = entry.getValue();
 
-            try {
-                BaseYggdrasilSource source = parseSource(name, config);
-                if (source != null) {
-                    sources.add(source);
+                try {
+                    BaseYggdrasilSource source = parseSource(name, config);
+                    if (source != null) {
+                        sources.add(source);
+                    }
+                } catch (Exception e) {
+                    MultiYggdrasilInjector.log("WARNING", "Failed to parse source '" + name + "': " + e.getMessage());
                 }
-            } catch (Exception e) {
-                MultiYggdrasilInjector.log("WARNING", "Failed to parse source '" + name + "': " + e.getMessage());
             }
         }
 
@@ -165,15 +167,12 @@ public class ConfigAgent {
         }
 
         // 根据类型创建源对象
-        switch (type) {
-            case OFFICIAL:
-                return parseOfficialSource(name, config, ordinal);
-            case BLESSING_SKIN:
-                return parseBlessingSkinSource(name, config, ordinal);
-            default:
-                MultiYggdrasilInjector.log("WARNING", "Unsupported type '" + type + "' for source '" + name + "'");
-                return null;
+        if (type == YggdrasilSourceType.OFFICIAL) {
+            return parseOfficialSource(name, config, ordinal);
+        } else if (type == YggdrasilSourceType.BLESSING_SKIN) {
+            return parseBlessingSkinSource(name, config, ordinal);
         }
+        return null;
     }
 
     /**

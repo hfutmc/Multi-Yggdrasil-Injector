@@ -6,7 +6,7 @@ import static moe.yushi.authlibinjector.util.IOUtils.CONTENT_TYPE_JSON;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
@@ -46,8 +46,7 @@ public class MultiSourceSessionFilter implements URLFilter {
     }
 
     @Override
-    public Optional<Response> handle(URLProcessor urlProcessor, String domain, String path, IHTTPSession session)
-            throws IOException {
+    public Optional<Response> handle(URLProcessor urlProcessor, String domain, String path, IHTTPSession session) {
         if (domain.equals("sessionserver.mojang.com")) {
             Matcher m = HASJOINED_PATH.matcher(path);
             if (m.find() && session.getMethod().equals("GET")) {
@@ -62,7 +61,7 @@ public class MultiSourceSessionFilter implements URLFilter {
         return Optional.empty();
     }
 
-    private Optional<Response> handleHasJoined(IHTTPSession session) throws IOException {
+    private Optional<Response> handleHasJoined(IHTTPSession session) {
         String queryString = session.getQueryParameterString();
         if (queryString == null) {
             return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
@@ -73,7 +72,7 @@ public class MultiSourceSessionFilter implements URLFilter {
             String urlStr = sessionRoot + "/session/minecraft/hasJoined?" + queryString;
 
             try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                HttpURLConnection conn = (HttpURLConnection) new URI(urlStr).toURL().openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(5000);
                 conn.setReadTimeout(5000);
@@ -132,7 +131,7 @@ public class MultiSourceSessionFilter implements URLFilter {
             String urlStr = sessionRoot + "/session/minecraft/join";
 
             try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                HttpURLConnection conn = (HttpURLConnection) new URI(urlStr).toURL().openConnection();
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");

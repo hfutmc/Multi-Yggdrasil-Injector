@@ -5,7 +5,7 @@ import static moe.yushi.authlibinjector.util.UUIDUtils.toUnsignedUUID;
 
 import java.io.InputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashSet;
@@ -27,7 +27,6 @@ import moe.yushi.authlibinjector.internal.fi.iki.elonen.Status;
 import moe.yushi.authlibinjector.internal.org.json.simple.JSONArray;
 import moe.yushi.authlibinjector.internal.org.json.simple.JSONObject;
 import moe.yushi.authlibinjector.internal.org.json.simple.parser.JSONParser;
-import moe.yushi.authlibinjector.internal.org.json.simple.parser.ParseException;
 import moe.yushi.authlibinjector.yggdrasil.GameProfile;
 import moe.yushi.authlibinjector.yggdrasil.GameProfile.PropertyValue;
 import moe.yushi.authlibinjector.yggdrasil.YggdrasilAPIProvider;
@@ -210,7 +209,6 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
                 buildServicesResponse(uuidStr, name, skins, capes)));
     }
 
-    @SuppressWarnings("unchecked")
     private static String buildServicesResponse(String uuidStr, String name,
             List<SkinEntry> skins, List<CapeEntry> capes) {
         JSONObject response = new JSONObject();
@@ -273,7 +271,7 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
 
     private static JSONObject httpGetJson(String urlStr) {
         try {
-            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            HttpURLConnection conn = (HttpURLConnection) new URI(urlStr).toURL().openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);

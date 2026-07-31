@@ -34,7 +34,7 @@ public class YggdrasilConfig {
             String apiRoot = source.getApiRoot();
             if (apiRoot == null || apiRoot.isEmpty()) continue;
             try {
-                java.net.URL url = new java.net.URL(apiRoot);
+                java.net.URL url = new java.net.URI(apiRoot).toURL();
                 String host = url.getHost();
                 // Add both the exact host AND a wildcard for subdomains
                 domains.add(host);

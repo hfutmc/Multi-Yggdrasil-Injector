@@ -1,0 +1,8 @@
+{
+  "id": "multi-yggdrasil",
+  "name": "MultiYggdrasil Injector",
+  "version": "${version}",
+  "description": "Multi-source Yggdrasil auth with cross-source skin restoration",
+  "authors": ["whisperlyric"],
+  "main": "dev.whisperlyric.multiyggdrasil.injector.velocity.MultiYggdrasilVelocityPlugin"
+}

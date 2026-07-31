@@ -1,24 +1,66 @@
 plugins {
     id 'java'
     id 'com.gradleup.shadow' version '9.0.0-beta8'
+    id 'idea'
 }
 
 repositories {
     mavenCentral()
+    maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+// ── Source sets ──
+// main:   agent code, compiled to Java 8 for cross-version compatibility
+// velocity: velocity plugin, compiled to Java 17 (needs velocity-api)
+sourceSets {
+    main {
+        java {
+            exclude 'dev/whisperlyric/multiyggdrasil/injector/velocity/**'
+        }
+    }
+    velocity {
+        java {
+            srcDirs = ['src/main/java']
+            include 'dev/whisperlyric/multiyggdrasil/injector/velocity/**'
+        }
+        compileClasspath += sourceSets.main.output
+        compileClasspath += sourceSets.main.compileClasspath
+    }
 }
 
 dependencies {
     implementation 'org.ow2.asm:asm:9.6'
     implementation files('libs/authlib-injector-1.2.8.jar')
+    compileOnly 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
+    velocityImplementation 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
 }
 
-tasks.withType(JavaCompile) {
-    options.release = 8
+// Main source: Java 8 bytecode (compatible with Java 8+ VMs)
+tasks.named('compileJava', JavaCompile) {
+    options.compilerArgs += ['-source', '8', '-target', '8']
     options.deprecation = true
 }
 
-version = '1.0.1'
+// Velocity source: Java 17 bytecode (Velocity runs on Java 17+)
+tasks.named('compileVelocityJava', JavaCompile) {
+    options.release = 17
+    options.deprecation = true
+}
+
+version = project_version
+
+processResources {
+    filesMatching('velocity-plugin.json') {
+        expand(version: project.version.toString())
+    }
+}
 
 jar {
     enabled = false
@@ -31,6 +73,8 @@ shadowJar {
     // to keep URL references in bytecode matching
     mergeServiceFiles()
     exclude 'META-INF/maven/**'
+    // Include velocity classes in the output jar
+    from sourceSets.velocity.output
     manifest {
         attributes (
             'Premain-Class': 'dev.whisperlyric.multiyggdrasil.injector.Premain',

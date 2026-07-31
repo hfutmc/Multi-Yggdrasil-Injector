@@ -7,7 +7,7 @@ import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.lang.instrument.Instrumentation;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PublicKey;
@@ -138,12 +138,6 @@ public final class MultiYggdrasilInjector {
         transformer.units.add(new ConstantURLTransformUnit(urlProcessor));
         transformer.units.add(new ConcatenateURLTransformUnit());
         transformer.units.add(new CitizensTransformer());
-
-        // Skin whitelist — allow common skin texture hosts via domain-list transform
-        SkinWhitelistTransformUnit.getWhitelistedDomains()
-                .addAll(config.getAllSkinDomains());
-        transformer.units.add(new SkinWhitelistTransformUnit());
-
         // Cross-version bypass: remove the domain-validation loop inside
         // YggdrasilMinecraftSessionService.unpackTextures so that external
         // skin hosts (skin.mualliance.ltd, littleskin.cn, etc.) are never
@@ -209,7 +203,7 @@ public final class MultiYggdrasilInjector {
 
     private static String httpGetString(String urlStr) {
         try {
-            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            HttpURLConnection conn = (HttpURLConnection) new URI(urlStr).toURL().openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);

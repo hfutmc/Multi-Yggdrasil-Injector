@@ -3,7 +3,7 @@ package dev.whisperlyric.multiyggdrasil.injector.skin;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -94,7 +94,7 @@ public final class MineSkinRestorer {
         String requestBody = "{\"url\":\"" + escapeJson(skinImageUrl) + "\"}";
         byte[] reqBytes = requestBody.getBytes(StandardCharsets.UTF_8);
 
-        HttpURLConnection conn = (HttpURLConnection) new URL(MINESKIN_API).openConnection();
+        HttpURLConnection conn = (HttpURLConnection) new URI(MINESKIN_API).toURL().openConnection();
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");
