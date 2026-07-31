@@ -1,55 +1,57 @@
 # MultiYggdrasil Injector
 
-基于 Java Agent 的多 Yggdrasil 认证源注入器，支持 Minecraft 服务端和 Velocity 代理。
+基于 [authlib-injector](https://github.com/yushijinhun/authlib-injector/) 的多 Yggdrasil 认证源注入器，支持 Minecraft 服务端和 Velocity 代理。
 
 ## 功能特性
 
-- ✅ 支持多个 Yggdrasil 认证源（官方、LittleSkin、ElyBy 等）
-- ✅ 基于 Java Agent，无需模组加载器
-- ✅ 支持 Minecraft 服务端
-- ✅ 支持 Velocity 代理服务器
-- ✅ 配置文件自动生成和管理
-- ✅ 优先级排序机制
-- ✅ 响应验证逻辑，避免空响应问题
-- ✅ 完善的错误处理和日志记录
+- 支持多个 Yggdrasil 认证源（官方、BlessingSkin 皮肤站等）
+- 跨源皮肤可见：通过 MineSkin API 自动转换非 Mojang 皮肤为官方 CDN URL
+- 双模式部署：Java Agent（独立服）或 Velocity Plugin（代理端）
+- 优先级排序机制（ordinal 越小越优先）
+- 自动生成示例配置文件
 
-## 架构设计
-
-参考 [authlib-injector](https://github.com/yushijinhun/authlib-injector/) 的成熟架构：
+## 架构
 
 ```
-字节码注入 (ASM)
+Java Agent / Velocity Plugin
     ↓
-Hook 方法调用
+URLFilter 链（HTTP 代理层）             TransformUnit 链（字节码层）
+├─ MultiSourceSessionFilter (hasJoined)  ├─ ConstantURLTransformUnit (URL 重写)
+├─ MultiSourceQueryProfileFilter         ├─ UnpackTexturesTransformUnit (域名检查绕过)
+├─ MultiSourceQueryUUIDsFilter           ├─ YggdrasilKeyTransformUnit (公钥注入)
+├─ * (来自 authlib-injector)             └─ * (来自 authlib-injector)
+└─ DefaultURLRedirector
     ↓
-业务逻辑实现
+MineSkinRestorer (皮肤 URL → textures.minecraft.net)
 ```
 
 ### 核心组件
 
-| 组件 | 说明 |
-|------|------|
-| `Premain` | Java Agent 入口点 |
-| `InjectorClassTransformer` | 类转换器管理器 |
-| `YggdrasilAuthServiceTransformer` | 认证服务转换器 |
-| `YggdrasilSessionServiceTransformer` | Session 服务转换器 |
-| `YggdrasilAuthServiceHook` | 认证服务 Hook（反射注入 Environment） |
-| `YggdrasilSessionServiceHook` | Session 服务 Hook（响应验证） |
-| `ConfigAgent` | 配置文件解析和管理 |
+| 组件                                | 说明                                       |
+|-----------------------------------|------------------------------------------|
+| `MultiYggdrasilInjector`          | Agent 入口，初始化 Filter + TransformUnit      |
+| `MultiSourceSessionFilter`        | hasJoined/join 跨源路由，皮肤签名剥离 + MineSkin 转换 |
+| `MultiSourceQueryProfileFilter`   | Profile 查询聚合                             |
+| `MultiSourceQueryUUIDsFilter`     | UUID 查询聚合                                |
+| `UnpackTexturesTransformUnit`     | 字节码绕过 `isAllowedTextureDomain`           |
+| `YggdrasilKeyTransformUnit`       | 注入多源公钥（复用 authlib-injector）              |
+| `MineSkinRestorer`                | 调用 MineSkin API，缓存结果                     |
+| `ConfigAgent` / `YggdrasilConfig` | 配置文件解析                                   |
+| `MultiYggdrasilVelocityPlugin`    | Velocity Plugin 入口                       |
 
 ## 使用方法
 
-### 1. 构建
+### 构建
 
 ```bash
-./gradlew build
+./gradlew shadowJar
 ```
 
-构建产物位于 `build/libs/MultiYggdrasilInjector-1.0.0.jar`
+产物：`build/libs/MultiYggdrasilInjector-1.0.2.jar`
 
-### 2. 配置
+### 配置
 
-创建配置文件 `config/multi-yggdrasil.ini`：
+在服务端目录的 `config/multi-yggdrasil.ini`（首次运行自动生成）：
 
 ```ini
 [MojangOfficial]
@@ -65,58 +67,41 @@ apiRoot = https://littleskin.cn/api/yggdrasil/
 ordinal = 1
 ```
 
-### 3. 启动
+### 部署
 
-**Minecraft 服务端：**
+**独立服（Forge / Fabric / Spigot / Paper）：**
+
 ```bash
-java -javaagent:MultiYggdrasilInjector-1.0.0.jar -jar server.jar
+java -javaagent:MultiYggdrasilInjector-1.0.2.jar -jar server.jar nogui
 ```
+
+服务端需保持 `online-mode=true`。
 
 **Velocity 代理：**
-```bash
-java -javaagent:MultiYggdrasilInjector-1.0.0.jar -jar velocity.jar
-```
+
+将 jar 放入 Velocity 的 `plugins/` 目录，启动时自动加载。配置文件放在 `plugins/multi-yggdrasil/config.yml`（首次运行自动生成）。
+
+子服需设为 `online-mode=false`。
 
 ## 配置说明
 
 ### 源类型
 
-| 类型 | 说明 | 必需字段 |
-|------|------|---------|
-| `OFFICIAL` | 官方或镜像源 | sessionHost, servicesHost, profilesHost |
-| `BLESSING_SKIN` | BlessingSkin 皮肤站 | apiRoot |
+| 类型              | 说明                                 | 必需字段                                    |
+|-----------------|------------------------------------|-----------------------------------------|
+| `BLESSING_SKIN` | BlessingSkin 皮肤站（LittleSkin、MUA 等） | apiRoot                                 |
+| `OFFICIAL`      | Mojang 官方或镜像                       | sessionHost, servicesHost, profilesHost |
 
 ### 优先级
 
-`ordinal` 值越小优先级越高，优先级高的源会被优先使用。
+`ordinal` 值越小优先级越高。登录时按 ordinal 顺序尝试各源，首个成功即返回。
 
-## 开发状态
+## 跨源皮肤
 
-✅ **功能完整，可进行测试**
+非 Mojang 域名的皮肤纹理（如 `littleskin.cn`）会被自动提交至 MineSkin API，返回 `textures.minecraft.net` 的 Mojang 签名版本。客户端域名检查自然通过，无需额外配置。
 
-- [x] Java Agent 框架
-- [x] 配置文件解析
-- [x] 多源配置支持
-- [x] YggdrasilAuthenticationService 字节码转换
-- [x] YggdrasilMinecraftSessionService 字节码转换
-- [x] Environment 多源注入
-- [x] 响应验证逻辑
-- [x] 完善的错误处理
-- [ ] 实际环境测试
-- [ ] 性能优化
-
-## 技术亮点
-
-1. **成熟的架构**：参考 authlib-injector 的生产级实现
-2. **分离关注点**：字节码操作与业务逻辑分离
-3. **易于调试**：Hook 方法可用标准 Java 调试器
-4. **自动配置**：首次运行自动生成配置文件
-5. **完善的日志**：详细的调试信息输出
+同一皮肤 URL 的结果会被缓存，后续登录零延迟。
 
 ## 许可证
 
 MIT License
-
-## 作者
-
-Whisperlyric
