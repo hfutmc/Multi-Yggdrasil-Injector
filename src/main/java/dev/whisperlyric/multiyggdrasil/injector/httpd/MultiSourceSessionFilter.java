@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
@@ -19,6 +20,9 @@ import moe.yushi.authlibinjector.httpd.URLProcessor;
 import moe.yushi.authlibinjector.internal.fi.iki.elonen.IHTTPSession;
 import moe.yushi.authlibinjector.internal.fi.iki.elonen.Response;
 import moe.yushi.authlibinjector.internal.fi.iki.elonen.Status;
+import moe.yushi.authlibinjector.internal.org.json.simple.JSONArray;
+import moe.yushi.authlibinjector.internal.org.json.simple.JSONObject;
+import moe.yushi.authlibinjector.internal.org.json.simple.parser.JSONParser;
 
 /**
  * Multi-source session filter that intercepts hasJoined and join endpoints,
@@ -80,11 +84,29 @@ public class MultiSourceSessionFilter implements URLFilter {
                         String respBody = new String(body, UTF_8);
                         String playerId = extractJsonString(respBody, "id");
                         String playerName = extractJsonString(respBody, "name");
+                        boolean hasTextures = respBody.contains("\"textures\"");
                         MultiYggdrasilInjector.log("INFO",
-                                "hasJoined OK [" + source.getName() + "] player=" + playerName + " uuid=" + playerId);
+                                "hasJoined OK [" + source.getName() + "] player=" + playerName
+                                + " uuid=" + playerId + " hasTextures=" + hasTextures);
+                        if (hasTextures) {
+                            // Decode the textures Base64 payload to extract skin/cape URLs
+                            decodeAndLogTextures(respBody, source.getName(), playerName);
+                        }
+
+                        // Rewrite texture URLs to pass client's isAllowedTextureDomain check
+                        String stripped = stripTextureSignatures(respBody);
+                        boolean sigStripped = !stripped.equals(respBody);
+                        respBody = stripped;
 
                         // Inject profileActions for MC 1.21+ compatibility
                         String modified = injectProfileActions(respBody);
+                        if (hasTextures) {
+                            MultiYggdrasilInjector.log("DEBUG",
+                                    "hasJoined final response [" + source.getName()
+                                    + "] urlRewritten=" + sigStripped
+                                    + " hasTexturesInProps=" + modified.contains("\"textures\"")
+                                    + " bodyLen=" + modified.length());
+                        }
                         return Optional.of(
                                 Response.newFixedLength(Status.OK, CONTENT_TYPE_JSON, modified));
                     }
@@ -187,6 +209,116 @@ public class MultiSourceSessionFilter implements URLFilter {
             }
         }
         return val.toString();
+    }
+
+    /**
+     * Decode the Base64-encoded textures payload from a hasJoined JSON response
+     * and log the actual skin/cape texture URLs.
+     */
+    private static void decodeAndLogTextures(String json, String sourceName, String playerName) {
+        try {
+            // Find the "textures" property value
+            int texturesIdx = json.indexOf("\"textures\"");
+            if (texturesIdx < 0) return;
+            int valIdx = json.indexOf("\"value\"", texturesIdx);
+            if (valIdx < 0) return;
+            int colon = json.indexOf(':', valIdx);
+            if (colon < 0) return;
+            int quoteStart = json.indexOf('"', colon + 1);
+            if (quoteStart < 0) return;
+            int quoteEnd = json.indexOf('"', quoteStart + 1);
+            if (quoteEnd < 0) return;
+            String base64Value = json.substring(quoteStart + 1, quoteEnd);
+
+            String decoded = new String(Base64.getDecoder().decode(base64Value), UTF_8);
+            JSONObject payload = (JSONObject) new JSONParser().parse(decoded);
+            JSONObject textures = (JSONObject) payload.get("textures");
+            if (textures == null) {
+                MultiYggdrasilInjector.log("WARNING",
+                        "hasJoined [" + sourceName + "] player=" + playerName
+                        + " has 'textures' JSON key but no inner textures map");
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("hasJoined TEXTURES [" + sourceName + "] player=" + playerName + " | ");
+            JSONObject skin = (JSONObject) textures.get("SKIN");
+            if (skin != null) {
+                String url = (String) skin.get("url");
+                sb.append("SKIN=").append(url != null ? url : "null");
+            }
+            JSONObject cape = (JSONObject) textures.get("CAPE");
+            if (cape != null) {
+                String url = (String) cape.get("url");
+                if (sb.charAt(sb.length() - 1) != '|') sb.append(", ");
+                sb.append("CAPE=").append(url != null ? url : "null");
+            }
+            MultiYggdrasilInjector.log("INFO", sb.toString());
+        } catch (Exception e) {
+            MultiYggdrasilInjector.log("WARNING",
+                    "Failed to decode textures for [" + sourceName + "]: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Rewrites skin/cape URLs in the textures property to end with
+     * {@code .mojang.com} so they pass the client's
+     * {@code isAllowedTextureDomain} check (which uses {@code endsWith}).
+     * <p>
+     * Appending a query parameter trick: the client checks the raw URL
+     * string against a domain whitelist using {@code String.endsWith()},
+     * so {@code https://littleskin.cn/textures/xxx?a=.mojang.com} will
+     * pass the check. The query parameter is ignored by the skin CDN.
+     */
+    static String stripTextureSignatures(String json) {
+        try {
+            JSONObject root = (JSONObject) new JSONParser().parse(json);
+            Object propsObj = root.get("properties");
+            if (!(propsObj instanceof JSONArray)) return json;
+            JSONArray properties = (JSONArray) propsObj;
+            boolean modified = false;
+            for (Object obj : properties) {
+                JSONObject prop = (JSONObject) obj;
+                if ("textures".equals(prop.get("name"))) {
+                    String value = (String) prop.get("value");
+                    if (value == null) continue;
+                    // Decode the Base64 textures payload
+                    String decoded = new String(Base64.getDecoder().decode(value), UTF_8);
+                    JSONObject payload = (JSONObject) new JSONParser().parse(decoded);
+                    JSONObject textures = (JSONObject) payload.get("textures");
+                    if (textures == null) continue;
+
+                    // Append .mojang.com suffix to every texture URL
+                    boolean urlChanged = false;
+                    for (Object key : textures.keySet()) {
+                        JSONObject tex = (JSONObject) textures.get(key);
+                        String url = (String) tex.get("url");
+                        if (url != null && !url.contains(".mojang.com")) {
+                            tex.put("url", url + "?a=.mojang.com");
+                            urlChanged = true;
+                        }
+                    }
+
+                    if (urlChanged) {
+                        String reencoded = payload.toJSONString();
+                        String newValue = Base64.getEncoder()
+                                .encodeToString(reencoded.getBytes(UTF_8));
+                        prop.put("value", newValue);
+                        modified = true;
+                        MultiYggdrasilInjector.log("DEBUG",
+                                "Texture URLs rewritten: " + textures);
+                    }
+                    break;
+                }
+            }
+            if (modified) {
+                return root.toJSONString();
+            }
+        } catch (Exception e) {
+            MultiYggdrasilInjector.log("WARNING",
+                    "Failed to rewrite texture URLs: " + e.getMessage());
+        }
+        return json;
     }
 
     private static byte[] readAllBytes(InputStream in) throws IOException {

@@ -55,6 +55,14 @@ public abstract class BaseYggdrasilSource implements Comparable<BaseYggdrasilSou
     public abstract String getProfilesRoot();
 
     /**
+     * 获取 API 根地址（metadata端点）
+     * @return API 根地址，不支持返回 null
+     */
+    public String getApiRoot() {
+        return null;
+    }
+
+    /**
      * 序列化为配置字符串
      * @return 配置行列表
      */

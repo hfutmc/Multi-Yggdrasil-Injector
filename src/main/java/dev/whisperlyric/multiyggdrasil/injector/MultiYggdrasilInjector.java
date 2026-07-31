@@ -2,10 +2,16 @@ package dev.whisperlyric.multiyggdrasil.injector;
 
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.lang.instrument.Instrumentation;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.PublicKey;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -19,6 +25,7 @@ import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryProfileFil
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryUUIDsFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceSessionFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceURLRedirector;
+import dev.whisperlyric.multiyggdrasil.injector.transform.UnpackTexturesTransformUnit;
 import moe.yushi.authlibinjector.httpd.*;
 import moe.yushi.authlibinjector.transform.ClassTransformer;
 import moe.yushi.authlibinjector.transform.support.*;
@@ -93,6 +100,31 @@ public final class MultiYggdrasilInjector {
             log("WARNING", "Failed to parse Mojang public key: " + e.getMessage());
         }
 
+        // Fetch public keys from all Yggdrasil sources for property signature validation
+        for (BaseYggdrasilSource source : sources) {
+            try {
+                String apiRoot = source.getApiRoot();
+                if (apiRoot == null || apiRoot.isEmpty()) continue;
+                String metadataJson = httpGetString(apiRoot);
+                if (metadataJson == null) {
+                    log("WARNING", "Failed to fetch metadata from [" + source.getName() + "] at " + apiRoot);
+                    continue;
+                }
+                String pemKey = extractSignaturePublicKey(metadataJson);
+                if (pemKey == null) {
+                    log("WARNING", "No signaturePublickey in metadata from [" + source.getName() + "]");
+                    continue;
+                }
+                PublicKey pubKey = parsePemPublicKey(pemKey);
+                if (pubKey != null) {
+                    YggdrasilKeyTransformUnit.PUBLIC_KEYS.add(pubKey);
+                    log("INFO", "Loaded public key from [" + source.getName() + "]");
+                }
+            } catch (Exception e) {
+                log("WARNING", "Failed to load key from [" + source.getName() + "]: " + e.getMessage());
+            }
+        }
+
         // Create URL processor with our redirector (first source used for fallback)
         MultiSourceURLRedirector redirector = new MultiSourceURLRedirector(sources.get(0));
         urlProcessor = new URLProcessor(filters, redirector);
@@ -107,9 +139,16 @@ public final class MultiYggdrasilInjector {
         transformer.units.add(new ConcatenateURLTransformUnit());
         transformer.units.add(new CitizensTransformer());
 
-        // Skin whitelist — allow common skin texture hosts
+        // Skin whitelist — allow common skin texture hosts via domain-list transform
         SkinWhitelistTransformUnit.getWhitelistedDomains()
                 .addAll(config.getAllSkinDomains());
+        transformer.units.add(new SkinWhitelistTransformUnit());
+
+        // Cross-version bypass: remove the domain-validation loop inside
+        // YggdrasilMinecraftSessionService.unpackTextures so that external
+        // skin hosts (skin.mualliance.ltd, littleskin.cn, etc.) are never
+        // rejected regardless of authlib version.
+        transformer.units.add(new UnpackTexturesTransformUnit());
 
         // Yggdrasil key patching (isSignatureValid → always true for recognized keys)
         transformer.units.add(new YggdrasilKeyTransformUnit());
@@ -164,6 +203,67 @@ public final class MultiYggdrasilInjector {
             "sun.",
             "net.java.",
         };
+    }
+
+    // ── Key fetching helpers ──
+
+    private static String httpGetString(String urlStr) {
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            if (conn.getResponseCode() != 200) {
+                conn.disconnect();
+                return null;
+            }
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int n;
+                while ((n = in.read(buf, total, buf.length - total)) > 0) {
+                    total += n;
+                    if (total == buf.length) {
+                        byte[] newBuf = new byte[buf.length * 2];
+                        System.arraycopy(buf, 0, newBuf, 0, total);
+                        buf = newBuf;
+                    }
+                }
+                return new String(buf, 0, total, java.nio.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String extractSignaturePublicKey(String json) {
+        try {
+            moe.yushi.authlibinjector.internal.org.json.simple.JSONObject obj =
+                (moe.yushi.authlibinjector.internal.org.json.simple.JSONObject)
+                new moe.yushi.authlibinjector.internal.org.json.simple.parser.JSONParser().parse(json);
+            Object key = obj.get("signaturePublickey");
+            if (key == null) key = obj.get("signaturePublicKey");
+            return key == null ? null : key.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static PublicKey parsePemPublicKey(String pem) {
+        try {
+            // Remove PEM header/footer
+            String base64 = pem
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s", "");
+            byte[] keyBytes = Base64.getDecoder().decode(base64);
+            X509EncodedKeySpec spec = new X509EncodedKeySpec(keyBytes);
+            KeyFactory kf = KeyFactory.getInstance("RSA");
+            return kf.generatePublic(spec);
+        } catch (Exception e) {
+            log("WARNING", "Failed to parse PEM public key: " + e.getMessage());
+            return null;
+        }
     }
 
     // Mojang public key (Base64-encoded DER)

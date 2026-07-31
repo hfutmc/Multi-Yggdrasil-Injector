@@ -31,14 +31,15 @@ public class YggdrasilConfig {
         domains.add("textures.minecraft.net");
         domains.add(".minecraft.net");
         for (BaseYggdrasilSource source : sources) {
-            if (source instanceof BlessingSkinYggdrasilSource) {
-                String apiRoot = ((BlessingSkinYggdrasilSource) source).getApiRoot();
-                // Extract host from apiRoot for skin domain whitelist
-                try {
-                    java.net.URL url = new java.net.URL(apiRoot);
-                    domains.add(url.getHost());
-                } catch (Exception ignored) {
-                }
+            String apiRoot = source.getApiRoot();
+            if (apiRoot == null || apiRoot.isEmpty()) continue;
+            try {
+                java.net.URL url = new java.net.URL(apiRoot);
+                String host = url.getHost();
+                // Add both the exact host AND a wildcard for subdomains
+                domains.add(host);
+                domains.add("." + host);
+            } catch (Exception ignored) {
             }
         }
         return domains;
