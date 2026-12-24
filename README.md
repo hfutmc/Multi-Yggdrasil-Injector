@@ -91,6 +91,7 @@ gameTimeoutMs = 10000
 connectTimeoutMs = 3000
 readTimeoutMs = 5000
 skinRestore = true
+skinWaitMs = 5000
 
 [MojangOfficial]
 type = OFFICIAL
@@ -151,6 +152,7 @@ java -javaagent:plugins/MultiYggdrasilInjector-1.0.3.jar -jar velocity.jar
 | `connectTimeoutMs`  | 3000   | 代理连接各认证源的超时                                                                       |
 | `readTimeoutMs`     | 5000   | 代理读取各认证源响应的超时                                                                    |
 | `skinRestore`       | true   | 用 MineSkin 生成非 Mojang 皮肤的官方副本；`false` 时原样透传 textures                          |
+| `skinWaitMs`        | 5000   | 登录时最多等正在生成的皮肤副本多久，不会超过游戏侧超时；`0` 表示不等，先以默认皮肤进服，下次登录换上 |
 
 `connectTimeoutMs + readTimeoutMs` 应小于 `gameTimeoutMs`，否则启动日志会有一条警告。
 
@@ -166,9 +168,9 @@ java -javaagent:plugins/MultiYggdrasilInjector-1.0.3.jar -jar velocity.jar
 
 非 Mojang 域名的皮肤（如 `littleskin.cn`）会在后台提交到 MineSkin，生成 `textures.minecraft.net` 上的 Mojang 签名副本。
 
-生成不在登录路径上：副本就绪前玩家以默认皮肤进服，就绪后（通常是下次登录）自动换上。某个皮肤生成失败只会让这个皮肤稍后重试，不影响别的玩家。
+生成在后台进行。登录时如果副本正在生成，最多等 `skinWaitMs`（默认 5 秒，且不会超过游戏侧超时），所以通常第一次进服就有皮肤；等不到就先以默认皮肤进服，下次登录自动换上。副本没有在生成时（例如被 MineSkin 限流，或这个皮肤上次生成失败）登录不等。某个皮肤生成失败只会让这个皮肤稍后重试，不影响别的玩家。
 
-同一皮肤 URL 的结果会缓存在内存里。
+同一皮肤 URL 的结果只缓存在内存里，服务端重启后要重新生成。
 
 ## 许可证
 

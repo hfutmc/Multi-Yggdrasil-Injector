@@ -10,11 +10,14 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import dev.whisperlyric.multiyggdrasil.injector.MultiYggdrasilInjector;
 import dev.whisperlyric.multiyggdrasil.injector.config.BaseYggdrasilSource;
+import dev.whisperlyric.multiyggdrasil.injector.config.Settings;
 import dev.whisperlyric.multiyggdrasil.injector.skin.MineSkinRestorer;
+import dev.whisperlyric.multiyggdrasil.injector.transform.AuthlibTimeoutTransformUnit;
 import moe.yushi.authlibinjector.httpd.URLFilter;
 import moe.yushi.authlibinjector.httpd.URLProcessor;
 import moe.yushi.authlibinjector.internal.fi.iki.elonen.IHTTPSession;
@@ -37,15 +40,23 @@ public class MultiSourceSessionFilter implements URLFilter {
 
     private static final Pattern HASJOINED_PATH = Pattern.compile("^/session/minecraft/hasJoined$");
     private static final Pattern JOIN_PATH = Pattern.compile("^/session/minecraft/join$");
+    // answering after the game side gave up on the request is the same as not answering at all
+    private static final int SAFETY_MARGIN_MS = 1000;
 
     private final SourceRouter router;
     private final UpstreamClient http;
     private final boolean skinRestore;
+    private final int skinWaitMs;
+    private final int gameTimeoutMs;
 
-    public MultiSourceSessionFilter(SourceRouter router, boolean skinRestore) {
+    public MultiSourceSessionFilter(SourceRouter router, Settings settings) {
         this.router = router;
         this.http = router.getHttp();
-        this.skinRestore = skinRestore;
+        this.skinRestore = settings.isSkinRestore();
+        this.skinWaitMs = settings.getSkinWaitMs();
+        this.gameTimeoutMs = settings.getGameTimeoutMs() > 0
+                ? settings.getGameTimeoutMs()
+                : AuthlibTimeoutTransformUnit.AUTHLIB_TIMEOUT_MS;
     }
 
     @Override
@@ -70,6 +81,7 @@ public class MultiSourceSessionFilter implements URLFilter {
     }
 
     private Optional<Response> handleHasJoined(IHTTPSession session) {
+        long requestStart = System.nanoTime();
         String queryString = session.getQueryParameterString();
         String username = firstParameter(session, "username");
         if (queryString == null || username == null || username.isEmpty()) {
@@ -97,7 +109,8 @@ public class MultiSourceSessionFilter implements URLFilter {
             router.remember(SourceRouter.uuidKey(profileId), joined.source().get());
         }
 
-        json = restoreTextures(json);
+        json = restoreTextures(json,
+                requestStart + TimeUnit.MILLISECONDS.toNanos(gameTimeoutMs - SAFETY_MARGIN_MS));
         MultiYggdrasilInjector.log("INFO", "hasJoined OK player=" + username
                 + " hasTextures=" + json.contains("\"textures\""));
         return Optional.of(Response.newFixedLength(Status.OK, CONTENT_TYPE_JSON, injectProfileActions(json)));
@@ -176,11 +189,13 @@ public class MultiSourceSessionFilter implements URLFilter {
     }
 
     /**
-     * Swaps a non-Mojang skin for the Mojang-signed copy that MineSkin generates for it,
-     * if that copy exists. It is generated in the background, so a missing copy costs this
-     * login nothing: the player joins without the skin and gets it on a later login.
+     * Swaps a non-Mojang skin for the Mojang-signed copy that MineSkin generates for it.
+     * A copy that exists is used right away. One that is being generated is waited for, so
+     * that the skin is there on the first login: for at most {@code skinWaitMs}, and never
+     * past {@code deadline}, where the game side gives up on the request. A player would
+     * rather join without the skin than not join at all.
      */
-    private String restoreTextures(String json) {
+    private String restoreTextures(String json, long deadline) {
         if (!skinRestore) {
             return json;
         }
@@ -201,17 +216,32 @@ public class MultiSourceSessionFilter implements URLFilter {
                 }
 
                 Optional<MineSkinRestorer.Result> restored = MineSkinRestorer.peek(skinUrl);
-                if (restored.isPresent()) {
-                    property.put("value", restored.get().value);
-                    property.put("signature", restored.get().signature);
-                    MultiYggdrasilInjector.log("INFO", "Using the MineSkin copy of " + skinUrl);
+                String outcome = null;
+                if (!restored.isPresent() && MineSkinRestorer.restoreAsync(skinUrl)) {
+                    long waitMs = Math.min(skinWaitMs, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+                    long start = System.nanoTime();
+                    restored = MineSkinRestorer.await(skinUrl, waitMs);
+                    long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                    outcome = restored.isPresent()
+                            ? "Waited " + waitedMs + "ms for the MineSkin copy of " + skinUrl
+                            : "No MineSkin copy of " + skinUrl + " after waiting " + waitedMs
+                                    + "ms, joining without the skin";
+                } else if (!restored.isPresent()) {
+                    // nothing is being generated; the copy may have arrived since the first look
+                    restored = MineSkinRestorer.peek(skinUrl);
+                }
+                MultiYggdrasilInjector.log("INFO", outcome != null ? outcome : restored.isPresent()
+                        ? "Using the MineSkin copy of " + skinUrl
+                        : "No MineSkin copy of " + skinUrl + " yet, joining without the skin");
+
+                if (!restored.isPresent()) {
+                    // Vanilla clients only load skins hosted by Mojang. Without a copy the player
+                    // joins with the default skin, rather than with one every client rejects.
+                    properties.remove(property);
                     return root.toJSONString();
                 }
-                MineSkinRestorer.restoreAsync(skinUrl);
-                // Vanilla clients only load skins hosted by Mojang. Until the copy is ready the
-                // player joins with the default skin, rather than with one every client rejects.
-                properties.remove(property);
-                MultiYggdrasilInjector.log("INFO", "No MineSkin copy of " + skinUrl + " yet, joining without the skin");
+                property.put("value", restored.get().value);
+                property.put("signature", restored.get().signature);
                 return root.toJSONString();
             }
             return json;

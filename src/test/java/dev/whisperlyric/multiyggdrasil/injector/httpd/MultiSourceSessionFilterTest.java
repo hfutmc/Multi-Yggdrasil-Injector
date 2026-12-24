@@ -16,6 +16,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,10 +62,46 @@ class MultiSourceSessionFilterTest {
         return Settings.parse(options);
     }
 
-    private Reply hasJoined(SourceRouter router, boolean skinRestore, String name) throws IOException {
-        MultiSourceSessionFilter filter = new MultiSourceSessionFilter(router, skinRestore);
+    /** Options for a filter: skin restoring as given, and skinWaitMs unless it is negative. */
+    private static Settings settings(boolean skinRestore, int skinWaitMs) {
+        Map<String, String> options = new HashMap<>();
+        options.put("connectTimeoutMs", "300");
+        options.put("readTimeoutMs", "5000");
+        if (!skinRestore) {
+            options.put("skinRestore", "false");
+        }
+        if (skinWaitMs >= 0) {
+            options.put("skinWaitMs", Integer.toString(skinWaitMs));
+        }
+        return Settings.parse(options);
+    }
+
+    private static Reply hasJoined(SourceRouter router, Settings settings, String name) throws IOException {
+        MultiSourceSessionFilter filter = new MultiSourceSessionFilter(router, settings);
         return new Reply(filter.handle(null, "sessionserver.mojang.com", "/session/minecraft/hasJoined",
                 FakeSession.get("username=" + name + "&serverId=x")).get());
+    }
+
+    private static Reply hasJoined(SourceRouter router, boolean skinRestore, String name) throws IOException {
+        return hasJoined(router, settings(skinRestore, -1), name);
+    }
+
+    /** A copy of a skin, as MineSkin returns it. */
+    private static MineSkinRestorer.Result copy(String value, String signature) {
+        try {
+            Constructor<?> constructor = MineSkinRestorer.Result.class.getDeclaredConstructor(String.class, String.class);
+            constructor.setAccessible(true);
+            return (MineSkinRestorer.Result) constructor.newInstance(value, signature);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Has MineSkin "generate" the copy of a skin: the returned future is what a login waits for. */
+    private static CompletableFuture<Object> generationOf(String url) throws Exception {
+        CompletableFuture<Object> generation = new CompletableFuture<>();
+        staticMap("IN_FLIGHT").put(url, generation);
+        return generation;
     }
 
     /** The textures property of a hasJoined response: [value, signature], or null if there is none. */
@@ -150,7 +187,7 @@ class MultiSourceSessionFilterTest {
     }
 
     private Reply join(SourceRouter router, String owner, String name) throws IOException {
-        MultiSourceSessionFilter filter = new MultiSourceSessionFilter(router, true);
+        MultiSourceSessionFilter filter = new MultiSourceSessionFilter(router, settings(true, -1));
         // the join goes to the session host (and has since authlib 1.5.21), not to the auth server
         return new Reply(filter.handle(null, "sessionserver.mojang.com", "/session/minecraft/join",
                 FakeSession.post(joinBody(owner, name))).get());
@@ -199,9 +236,7 @@ class MultiSourceSessionFilterTest {
         skin.skinUrl = url;
         SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
 
-        Constructor<?> constructor = MineSkinRestorer.Result.class.getDeclaredConstructor(String.class, String.class);
-        constructor.setAccessible(true);
-        staticMap("CACHE").put(url, constructor.newInstance("Y29weQ==", "c2ln"));
+        staticMap("CACHE").put(url, copy("Y29weQ==", "c2ln"));
 
         String[] textures = texturesOf(hasJoined(router, true, "skinAlice").body);
 
@@ -223,6 +258,114 @@ class MultiSourceSessionFilterTest {
         assertEquals(200, reply.status);
         assertNull(texturesOf(reply.body), "no copy yet: the skin is left out, not waited for");
         assertTrue(elapsedMs(start) < 2000, "took " + elapsedMs(start) + "ms");
+    }
+
+    @Test
+    void theFirstLoginWaitsForASkinCopyThatIsBeingGenerated() throws Exception {
+        String url = "https://littleskin.cn/skinlib/texture/generating.png";
+        skin.skinUrl = url;
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+        CompletableFuture<Object> generation = generationOf(url);
+        Thread mineSkin = new Thread(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                return;
+            }
+            generation.complete(copy("Y29weQ==", "c2ln"));
+        });
+        try {
+            mineSkin.start();
+
+            long start = System.nanoTime();
+            Reply reply = hasJoined(router, settings(true, 5000), "skinAlice");
+
+            String[] textures = texturesOf(reply.body);
+            assertEquals("Y29weQ==", textures[0], "the first login carries the copy");
+            assertTrue(elapsedMs(start) >= 250, "the login waited for the copy, took " + elapsedMs(start) + "ms");
+        } finally {
+            staticMap("IN_FLIGHT").remove(url);
+        }
+    }
+
+    @Test
+    void aLoginStopsWaitingForASkinCopyAfterSkinWaitMs() throws Exception {
+        String url = "https://littleskin.cn/skinlib/texture/slow.png";
+        skin.skinUrl = url;
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+        // never completes: MineSkin takes longer than the login may wait
+        generationOf(url);
+        try {
+            long start = System.nanoTime();
+            Reply reply = hasJoined(router, settings(true, 300), "skinAlice");
+            long elapsed = elapsedMs(start);
+
+            assertNull(texturesOf(reply.body), "no copy in time: the skin is left out");
+            assertTrue(elapsed >= 250, "the login waited skinWaitMs, took " + elapsed + "ms");
+            assertTrue(elapsed < 2500, "the login stopped waiting, took " + elapsed + "ms");
+        } finally {
+            staticMap("IN_FLIGHT").remove(url);
+        }
+    }
+
+    @Test
+    void aLoginNeverWaitsLongerThanTheGameSideWaitsForIt() throws Exception {
+        String url = "https://littleskin.cn/skinlib/texture/toolate.png";
+        skin.skinUrl = url;
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+        generationOf(url);
+        try {
+            // skinWaitMs would allow 5 s, but the game gives up on this request after 2 s
+            Map<String, String> options = new HashMap<>();
+            options.put("gameTimeoutMs", "2000");
+            options.put("skinWaitMs", "5000");
+
+            long start = System.nanoTime();
+            Reply reply = hasJoined(router, Settings.parse(options), "skinAlice");
+            long elapsed = elapsedMs(start);
+
+            assertNull(texturesOf(reply.body));
+            assertTrue(elapsed >= 500, "the login used the room there was, took " + elapsed + "ms");
+            assertTrue(elapsed < 1800, "the login answered before the game side gave up, took " + elapsed + "ms");
+        } finally {
+            staticMap("IN_FLIGHT").remove(url);
+        }
+    }
+
+    @Test
+    void aLoginDoesNotWaitWhenSkinWaitMsIsZero() throws Exception {
+        String url = "https://littleskin.cn/skinlib/texture/nowait.png";
+        skin.skinUrl = url;
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+        generationOf(url);
+        try {
+            long start = System.nanoTime();
+            Reply reply = hasJoined(router, settings(true, 0), "skinAlice");
+
+            assertNull(texturesOf(reply.body));
+            assertTrue(elapsedMs(start) < 1000, "took " + elapsedMs(start) + "ms");
+        } finally {
+            staticMap("IN_FLIGHT").remove(url);
+        }
+    }
+
+    @Test
+    void aLoginDoesNotWaitForAGenerationThatFailed() throws Exception {
+        String url = "https://littleskin.cn/skinlib/texture/failed.png";
+        skin.skinUrl = url;
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+        // the entry is still there, as it is for a moment after a generation failed
+        generationOf(url).complete(null);
+        try {
+            long start = System.nanoTime();
+            Reply reply = hasJoined(router, settings(true, 5000), "skinAlice");
+
+            assertNull(texturesOf(reply.body));
+            assertTrue(elapsedMs(start) < 1500, "a failed generation releases the login at once, took "
+                    + elapsedMs(start) + "ms");
+        } finally {
+            staticMap("IN_FLIGHT").remove(url);
+        }
     }
 
     @SuppressWarnings("unchecked")

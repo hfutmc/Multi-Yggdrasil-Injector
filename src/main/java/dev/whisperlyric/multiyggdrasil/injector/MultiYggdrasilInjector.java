@@ -100,7 +100,7 @@ public final class MultiYggdrasilInjector {
         List<URLFilter> filters = new ArrayList<>();
 
         // 1. Multi-source session filter: hasJoined & join across all sources
-        filters.add(new MultiSourceSessionFilter(router, settings.isSkinRestore()));
+        filters.add(new MultiSourceSessionFilter(router, settings));
 
         // 2. Multi-source profile query
         filters.add(new MultiSourceQueryProfileFilter(router));

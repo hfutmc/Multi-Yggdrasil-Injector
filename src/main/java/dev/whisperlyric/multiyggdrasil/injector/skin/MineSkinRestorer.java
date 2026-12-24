@@ -10,10 +10,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import dev.whisperlyric.multiyggdrasil.injector.MultiYggdrasilInjector;
 
@@ -22,9 +25,11 @@ import dev.whisperlyric.multiyggdrasil.injector.MultiYggdrasilInjector;
  * getting back Mojang-signed texture data whose URL points to
  * {@code textures.minecraft.net}, which vanilla clients accept.
  * <p>
- * Generating a copy takes seconds, so it never happens on the login path:
- * a cache miss only schedules the work ({@link #restoreAsync}), and the copy is
- * picked up by {@link #peek} on a later login.
+ * Generating a copy takes seconds, so it runs in the background: a cache miss
+ * only schedules the work ({@link #restoreAsync}). A login may wait a bounded
+ * time for work that is under way ({@link #await}), so that the skin is there
+ * on the first login rather than on the next; {@link #peek} serves the copy
+ * once it is done.
  * <p>
  * A failure only backs off the one skin it happened for. One player's skin that
  * MineSkin cannot handle must not cost everybody else theirs.
@@ -45,8 +50,9 @@ public final class MineSkinRestorer {
 
     // Cache: skinImageUrl → Result
     private static final Map<String, Result> CACHE = new ConcurrentHashMap<>();
-    // skins whose copy is being generated right now
-    private static final java.util.Set<String> IN_FLIGHT = ConcurrentHashMap.newKeySet();
+    // skins whose copy is being generated right now; the future completes with the copy,
+    // or with null when the generation fails
+    private static final Map<String, CompletableFuture<Result>> IN_FLIGHT = new ConcurrentHashMap<>();
     // skinImageUrl → earliest time a failed generation may be tried again
     private static final Map<String, Long> RETRY_AT = new ConcurrentHashMap<>();
     // set when MineSkin answers 429: that is about us, not about a particular skin
@@ -105,38 +111,71 @@ public final class MineSkinRestorer {
     /**
      * Starts generating the Mojang-signed copy of a skin in the background and returns
      * immediately; the copy becomes visible to {@link #peek} once it is done.
-     * Does nothing if the skin is already cached, currently being generated, recently failed,
-     * or MineSkin is rate-limiting us.
+     * Does nothing if the skin is already cached, recently failed, or MineSkin is
+     * rate-limiting us.
      *
      * @param skinImageUrl the direct URL to the skin PNG image
+     * @return whether a generation is under way for this skin, started now or earlier
      */
-    public static void restoreAsync(String skinImageUrl) {
+    public static boolean restoreAsync(String skinImageUrl) {
         if (skinImageUrl == null || skinImageUrl.isEmpty() || CACHE.containsKey(skinImageUrl)) {
-            return;
+            return false;
         }
         long now = System.currentTimeMillis();
         if (now < rateLimitedUntil) {
-            return;
+            return false;
         }
         Long retryAt = RETRY_AT.get(skinImageUrl);
         if (retryAt != null && now < retryAt) {
-            return;
+            return false;
         }
-        if (!IN_FLIGHT.add(skinImageUrl)) {
-            return;
+        CompletableFuture<Result> future = new CompletableFuture<>();
+        if (IN_FLIGHT.putIfAbsent(skinImageUrl, future) != null) {
+            return true;
+        }
+        if (CACHE.containsKey(skinImageUrl)) {
+            // a generation that was under way at the first check has finished since
+            IN_FLIGHT.remove(skinImageUrl);
+            return false;
         }
         try {
-            EXECUTOR.execute(() -> generate(skinImageUrl));
+            EXECUTOR.execute(() -> generate(skinImageUrl, future));
         } catch (RejectedExecutionException e) {
             // the queue is full: try again later rather than never
             IN_FLIGHT.remove(skinImageUrl);
             RETRY_AT.put(skinImageUrl, now + BUSY_RETRY_MS);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Waits for the copy of a skin that is being generated, for at most the given time.
+     * Never waits when nothing is being generated for the skin.
+     *
+     * @param skinImageUrl the direct URL to the skin PNG image
+     * @param timeoutMs how long to wait at most
+     * @return the copy, if it was ready in time
+     */
+    public static Optional<Result> await(String skinImageUrl, long timeoutMs) {
+        CompletableFuture<Result> future = IN_FLIGHT.get(skinImageUrl);
+        if (future == null || timeoutMs <= 0) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.ofNullable(future.get(timeoutMs, TimeUnit.MILLISECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        } catch (TimeoutException | ExecutionException e) {
+            return Optional.empty();
         }
     }
 
-    private static void generate(String skinImageUrl) {
+    private static void generate(String skinImageUrl, CompletableFuture<Result> future) {
+        Result result = null;
         try {
-            Result result = doRestore(skinImageUrl);
+            result = doRestore(skinImageUrl);
             if (result != null) {
                 CACHE.put(skinImageUrl, result);
                 RETRY_AT.remove(skinImageUrl);
@@ -150,6 +189,8 @@ public final class MineSkinRestorer {
             MultiYggdrasilInjector.log("WARNING",
                     "MineSkin restore failed for " + skinImageUrl + ": " + e.getMessage());
         } finally {
+            // before the entry goes: whoever is waiting on the future gets the answer
+            future.complete(result);
             IN_FLIGHT.remove(skinImageUrl);
         }
     }

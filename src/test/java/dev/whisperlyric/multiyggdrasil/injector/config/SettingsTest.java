@@ -18,6 +18,7 @@ class SettingsTest {
         assertEquals(Settings.DEFAULT_CONNECT_TIMEOUT_MS, settings.getConnectTimeoutMs());
         assertEquals(Settings.DEFAULT_READ_TIMEOUT_MS, settings.getReadTimeoutMs());
         assertTrue(settings.isSkinRestore());
+        assertEquals(Settings.DEFAULT_SKIN_WAIT_MS, settings.getSkinWaitMs());
     }
 
     @Test
@@ -26,12 +27,14 @@ class SettingsTest {
                 "gameTimeoutMs", "0",
                 "connectTimeoutMs", "1500",
                 "readTimeoutMs", "2500",
-                "skinRestore", "false"));
+                "skinRestore", "false",
+                "skinWaitMs", "0"));
 
         assertEquals(0, settings.getGameTimeoutMs());
         assertEquals(1500, settings.getConnectTimeoutMs());
         assertEquals(2500, settings.getReadTimeoutMs());
         assertFalse(settings.isSkinRestore());
+        assertEquals(0, settings.getSkinWaitMs());
     }
 
     @Test
@@ -39,11 +42,13 @@ class SettingsTest {
         Settings settings = Settings.parse(Map.of(
                 "gameTimeoutMs", "soon",
                 "readTimeoutMs", "-5",
-                "skinRestore", "maybe"));
+                "skinRestore", "maybe",
+                "skinWaitMs", "-1"));
 
         assertEquals(Settings.DEFAULT_GAME_TIMEOUT_MS, settings.getGameTimeoutMs());
         assertEquals(Settings.DEFAULT_CONNECT_TIMEOUT_MS, settings.getConnectTimeoutMs());
         assertEquals(Settings.DEFAULT_READ_TIMEOUT_MS, settings.getReadTimeoutMs());
         assertTrue(settings.isSkinRestore());
+        assertEquals(Settings.DEFAULT_SKIN_WAIT_MS, settings.getSkinWaitMs());
     }
 }

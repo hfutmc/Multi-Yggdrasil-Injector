@@ -27,18 +27,27 @@ public class Settings {
     public static final int DEFAULT_CONNECT_TIMEOUT_MS = 3_000;
     public static final int DEFAULT_READ_TIMEOUT_MS = 5_000;
 
+    /**
+     * How long a login waits at most for the skin copy that MineSkin is generating, in ms.
+     * 0 never waits: the player joins without the skin and gets it on a later login.
+     */
+    public static final int DEFAULT_SKIN_WAIT_MS = 5_000;
+
     private static final int MAX_TIMEOUT_MS = 600_000;
 
     private final int gameTimeoutMs;
     private final int connectTimeoutMs;
     private final int readTimeoutMs;
     private final boolean skinRestore;
+    private final int skinWaitMs;
 
-    private Settings(int gameTimeoutMs, int connectTimeoutMs, int readTimeoutMs, boolean skinRestore) {
+    private Settings(int gameTimeoutMs, int connectTimeoutMs, int readTimeoutMs, boolean skinRestore,
+            int skinWaitMs) {
         this.gameTimeoutMs = gameTimeoutMs;
         this.connectTimeoutMs = connectTimeoutMs;
         this.readTimeoutMs = readTimeoutMs;
         this.skinRestore = skinRestore;
+        this.skinWaitMs = skinWaitMs;
     }
 
     /**
@@ -60,7 +69,8 @@ public class Settings {
                 intOption(options, "gameTimeoutMs", DEFAULT_GAME_TIMEOUT_MS, 0),
                 intOption(options, "connectTimeoutMs", DEFAULT_CONNECT_TIMEOUT_MS, 100),
                 intOption(options, "readTimeoutMs", DEFAULT_READ_TIMEOUT_MS, 100),
-                boolOption(options, "skinRestore", true));
+                boolOption(options, "skinRestore", true),
+                intOption(options, "skinWaitMs", DEFAULT_SKIN_WAIT_MS, 0));
     }
 
     private static int intOption(Map<String, String> options, String key, int defaultValue, int min) {
@@ -130,5 +140,13 @@ public class Settings {
      */
     public boolean isSkinRestore() {
         return skinRestore;
+    }
+
+    /**
+     * Returns how long a login waits at most for a skin copy that is being generated.
+     * @return the wait in ms; 0 when a login never waits
+     */
+    public int getSkinWaitMs() {
+        return skinWaitMs;
     }
 }
