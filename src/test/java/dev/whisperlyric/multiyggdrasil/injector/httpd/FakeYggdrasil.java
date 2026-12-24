@@ -123,7 +123,8 @@ final class FakeYggdrasil implements AutoCloseable {
         } else if (path.contains("/session/minecraft/profile/")) {
             String uuid = path.substring(path.lastIndexOf('/') + 1);
             send(exchange, owns(uuid) ? 200 : 204, owns(uuid) ? profileJson(nameOf(uuid)) : null);
-        } else if (path.endsWith("/profiles/minecraft") && !path.contains("/users/")) {
+        } else if (path.equals("/profiles/minecraft") || path.equals("/api/yggdrasil/api/profiles/minecraft")) {
+            // the name lookup where Mojang serves it, and where the Yggdrasil spec (and LittleSkin) do
             StringBuilder out = new StringBuilder("[");
             for (String name : body.replace("[", "").replace("]", "").replace("\"", "").split(",")) {
                 if (name.isEmpty() || !owns(name)) {

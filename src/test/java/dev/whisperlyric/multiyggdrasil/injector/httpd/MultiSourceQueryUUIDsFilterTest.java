@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import dev.whisperlyric.multiyggdrasil.injector.config.BaseYggdrasilSource;
+import dev.whisperlyric.multiyggdrasil.injector.config.BlessingSkinYggdrasilSource;
 import dev.whisperlyric.multiyggdrasil.injector.config.Settings;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.FakeSession.Reply;
 import moe.yushi.authlibinjector.internal.fi.iki.elonen.Response;
@@ -70,10 +71,28 @@ class MultiSourceQueryUUIDsFilterTest {
 
     @Test
     void blessingSkinNamesResolve() throws IOException {
+        // {apiRoot}/api/profiles/minecraft is where the Yggdrasil spec (and LittleSkin) serve the
+        // lookup; at {apiRoot}/profiles/profiles/minecraft, where it used to be asked, nobody is
         Reply reply = handle("api.mojang.com", "/profiles/minecraft", FakeSession.post("[\"skinBob\"]"));
 
         assertEquals(200, reply.status);
         assertEquals("[{\"id\":\"" + SKIN_BOB + "\",\"name\":\"skinBob\"}]", reply.body);
+        assertEquals(1, mojang.requests.get(), "Mojang, which doesn't have him, is asked once");
+        assertEquals(1, skin.requests.get(), "and so is LittleSkin, at the right endpoint");
+    }
+
+    @Test
+    void aSourceWithoutTheLookupEndpointIsNotReadAsKnowingNobody() throws IOException {
+        // a 404 means the endpoint is not there. "Unknown player" is cached by the game for hours;
+        // "unavailable" has it asked again next time, with a warning that names the endpoint
+        BaseYggdrasilSource misplaced = new BlessingSkinYggdrasilSource("Misplaced", skin.root + "/wrong/", 0);
+        MultiSourceQueryUUIDsFilter only = new MultiSourceQueryUUIDsFilter(new SourceRouter(
+                java.util.Collections.singletonList(misplaced), timeouts(300, 5000)));
+
+        Optional<Response> response = only.handle(null, "api.mojang.com", "/profiles/minecraft",
+                FakeSession.post("[\"skinBob\"]"));
+
+        assertEquals(503, new Reply(response.get()).status);
     }
 
     @Test
