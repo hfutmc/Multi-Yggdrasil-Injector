@@ -5,6 +5,7 @@ import static dev.whisperlyric.multiyggdrasil.injector.httpd.FakeYggdrasil.uuidO
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -166,6 +167,22 @@ class MultiSourceSessionFilterTest {
 
         assertEquals("Y29weQ==", textures[0]);
         assertEquals("c2ln", textures[1]);
+    }
+
+    @Test
+    void withoutACopyThePlayerJoinsWithoutTheSkinAndNothingBlocks() throws Exception {
+        String url = "https://littleskin.cn/skinlib/texture/notcopied.png";
+        skin.skinUrl = url;
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+        // marked as "tried recently", so that no generation is started from the test
+        staticMap("RETRY_AT").put(url, System.currentTimeMillis() + 60_000);
+
+        long start = System.nanoTime();
+        Reply reply = hasJoined(router, true, "skinAlice");
+
+        assertEquals(200, reply.status);
+        assertNull(texturesOf(reply.body), "no copy yet: the skin is left out, not waited for");
+        assertTrue(elapsedMs(start) < 2000, "took " + elapsedMs(start) + "ms");
     }
 
     @SuppressWarnings("unchecked")
