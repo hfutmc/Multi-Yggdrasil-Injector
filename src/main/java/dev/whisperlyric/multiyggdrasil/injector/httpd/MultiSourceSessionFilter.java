@@ -174,8 +174,9 @@ public class MultiSourceSessionFilter implements URLFilter {
     }
 
     /**
-     * Replaces a skin not hosted by Mojang with the Mojang-signed copy MineSkin generates for
-     * it. Waits for the copy, for up to 8 seconds.
+     * Swaps a non-Mojang skin for the Mojang-signed copy that MineSkin generates for it,
+     * if that copy exists. It is generated in the background, so a missing copy costs this
+     * login nothing: the player joins without the skin and gets it on a later login.
      */
     private String restoreTextures(String json) {
         if (!skinRestore) {
@@ -197,18 +198,18 @@ public class MultiSourceSessionFilter implements URLFilter {
                     return json;
                 }
 
-                MineSkinRestorer.Result result;
-                try {
-                    result = MineSkinRestorer.restore(skinUrl).get(8, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (Exception e) {
-                    result = null;
-                }
-                if (result == null) {
-                    properties.remove(property);
+                Optional<MineSkinRestorer.Result> restored = MineSkinRestorer.peek(skinUrl);
+                if (restored.isPresent()) {
+                    property.put("value", restored.get().value);
+                    property.put("signature", restored.get().signature);
+                    MultiYggdrasilInjector.log("INFO", "Using the MineSkin copy of " + skinUrl);
                     return root.toJSONString();
                 }
-                property.put("value", result.value);
-                property.put("signature", result.signature);
+                MineSkinRestorer.restoreAsync(skinUrl);
+                // Vanilla clients only load skins hosted by Mojang. Until the copy is ready the
+                // player joins with the default skin, rather than with one every client rejects.
+                properties.remove(property);
+                MultiYggdrasilInjector.log("INFO", "No MineSkin copy of " + skinUrl + " yet, joining without the skin");
                 return root.toJSONString();
             }
             return json;

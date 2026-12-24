@@ -4,42 +4,60 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.Optional;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import dev.whisperlyric.multiyggdrasil.injector.MultiYggdrasilInjector;
 
 /**
  * Restores cross-source skins by uploading them to MineSkin.org and
- * getting back Mojang-signed texture data that passes the client's
- * {@code isAllowedTextureDomain} check.
- *
- * <p>Results are cached in memory by input URL to avoid repeated API calls.
+ * getting back Mojang-signed texture data whose URL points to
+ * {@code textures.minecraft.net}, which vanilla clients accept.
+ * <p>
+ * Generating a copy takes seconds, so it never happens on the login path:
+ * a cache miss only schedules the work ({@link #restoreAsync}), and the copy is
+ * picked up by {@link #peek} on a later login.
+ * <p>
+ * A failure only backs off the one skin it happened for. One player's skin that
+ * MineSkin cannot handle must not cost everybody else theirs.
  */
 public final class MineSkinRestorer {
 
     private static final String MINESKIN_API = "https://api.mineskin.org/generate/url";
-    private static final String[] MOJANG_DOMAINS = {
-            ".minecraft.net", ".mojang.com", "textures.minecraft.net"
-    };
+
+    private static final int CONNECT_TIMEOUT_MS = 3000;
+    // generation downloads the skin and uploads it through a Minecraft account: slow, but
+    // it runs in the background
+    private static final int READ_TIMEOUT_MS = 30000;
+
+    private static final long FAIL_RETRY_MS = 10 * 60_000;
+    private static final long BUSY_RETRY_MS = 30_000;
+    private static final long RATE_LIMIT_DEFAULT_MS = 60_000;
+    private static final long RATE_LIMIT_MAX_MS = 15 * 60_000;
 
     // Cache: skinImageUrl → Result
     private static final Map<String, Result> CACHE = new ConcurrentHashMap<>();
+    // skins whose copy is being generated right now
+    private static final java.util.Set<String> IN_FLIGHT = ConcurrentHashMap.newKeySet();
+    // skinImageUrl → earliest time a failed generation may be tried again
+    private static final Map<String, Long> RETRY_AT = new ConcurrentHashMap<>();
+    // set when MineSkin answers 429: that is about us, not about a particular skin
+    private static volatile long rateLimitedUntil = 0;
 
-    // Fail-fast: if MineSkin API is unreachable, skip all subsequent requests
-    private static volatile boolean apiUnreachable = false;
-    private static volatile long lastUnreachableTime = 0;
-    private static final long UNREACHABLE_COOLDOWN = 300_000; // 5 minutes
-
-    private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(2,
-            r -> {
-                Thread t = new Thread(r, "MineSkin-Restorer");
-                t.setDaemon(true);
-                return t;
+    // Bounded on purpose: queueing is fine, piling up without limit is not
+    private static final ThreadPoolExecutor EXECUTOR = new ThreadPoolExecutor(2, 4, 60, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64), runnable -> {
+                Thread thread = new Thread(runnable, "MineSkin-Restorer");
+                thread.setDaemon(true);
+                return thread;
             });
 
     private MineSkinRestorer() {}
@@ -54,56 +72,86 @@ public final class MineSkinRestorer {
     }
 
     /**
-     * Returns true if the given URL is from a Mojang-managed texture domain
-     * and doesn't need restoration.
+     * Returns true if the given URL is hosted by Mojang and doesn't need restoration.
      */
     public static boolean isMojangDomain(String url) {
-        if (url == null || url.isEmpty()) return true;
-        String lower = url.toLowerCase();
-        for (String domain : MOJANG_DOMAINS) {
-            if (lower.contains(domain)) return true;
+        if (url == null || url.isEmpty()) {
+            return true;
         }
-        return false;
+        String host;
+        try {
+            host = new URI(url).getHost();
+        } catch (URISyntaxException e) {
+            return false;
+        }
+        if (host == null) {
+            return false;
+        }
+        String domain = host.toLowerCase(Locale.ROOT);
+        return domain.equals("mojang.com") || domain.equals("minecraft.net")
+                || domain.endsWith(".mojang.com") || domain.endsWith(".minecraft.net");
     }
 
     /**
-     * Restores a skin by uploading it to MineSkin and returning
-     * Mojang-signed textures. The result may come from cache.
+     * Never blocks.
      *
      * @param skinImageUrl the direct URL to the skin PNG image
-     * @return a future containing the Mojang-signed textures, or null on failure
+     * @return the Mojang-signed textures, if a copy has been generated for this skin already
      */
-    public static CompletableFuture<Result> restore(String skinImageUrl) {
-        if (skinImageUrl == null || skinImageUrl.isEmpty()) {
-            return CompletableFuture.completedFuture(null);
-        }
+    public static Optional<Result> peek(String skinImageUrl) {
+        return Optional.ofNullable(CACHE.get(skinImageUrl));
+    }
 
-        // Check cache
-        Result cached = CACHE.get(skinImageUrl);
-        if (cached != null) {
-            return CompletableFuture.completedFuture(cached);
+    /**
+     * Starts generating the Mojang-signed copy of a skin in the background and returns
+     * immediately; the copy becomes visible to {@link #peek} once it is done.
+     * Does nothing if the skin is already cached, currently being generated, recently failed,
+     * or MineSkin is rate-limiting us.
+     *
+     * @param skinImageUrl the direct URL to the skin PNG image
+     */
+    public static void restoreAsync(String skinImageUrl) {
+        if (skinImageUrl == null || skinImageUrl.isEmpty() || CACHE.containsKey(skinImageUrl)) {
+            return;
         }
+        long now = System.currentTimeMillis();
+        if (now < rateLimitedUntil) {
+            return;
+        }
+        Long retryAt = RETRY_AT.get(skinImageUrl);
+        if (retryAt != null && now < retryAt) {
+            return;
+        }
+        if (!IN_FLIGHT.add(skinImageUrl)) {
+            return;
+        }
+        try {
+            EXECUTOR.execute(() -> generate(skinImageUrl));
+        } catch (RejectedExecutionException e) {
+            // the queue is full: try again later rather than never
+            IN_FLIGHT.remove(skinImageUrl);
+            RETRY_AT.put(skinImageUrl, now + BUSY_RETRY_MS);
+        }
+    }
 
-        // Fail-fast: skip if API was recently unreachable
-        if (apiUnreachable) {
-            if (System.currentTimeMillis() - lastUnreachableTime < UNREACHABLE_COOLDOWN) {
-                return CompletableFuture.completedFuture(null);
+    private static void generate(String skinImageUrl) {
+        try {
+            Result result = doRestore(skinImageUrl);
+            if (result != null) {
+                CACHE.put(skinImageUrl, result);
+                RETRY_AT.remove(skinImageUrl);
+                MultiYggdrasilInjector.log("INFO",
+                        "MineSkin restored skin: " + skinImageUrl + " -> textures.minecraft.net");
+            } else {
+                RETRY_AT.put(skinImageUrl, System.currentTimeMillis() + FAIL_RETRY_MS);
             }
-            // Cooldown expired, allow retry
-            apiUnreachable = false;
+        } catch (Exception e) {
+            RETRY_AT.put(skinImageUrl, System.currentTimeMillis() + FAIL_RETRY_MS);
+            MultiYggdrasilInjector.log("WARNING",
+                    "MineSkin restore failed for " + skinImageUrl + ": " + e.getMessage());
+        } finally {
+            IN_FLIGHT.remove(skinImageUrl);
         }
-
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return doRestore(skinImageUrl);
-            } catch (Exception e) {
-                apiUnreachable = true;
-                lastUnreachableTime = System.currentTimeMillis();
-                MultiYggdrasilInjector.log("WARNING",
-                        "MineSkin restore failed for " + skinImageUrl + ": " + e.getMessage());
-                return null;
-            }
-        }, EXECUTOR);
     }
 
     private static Result doRestore(String skinImageUrl) throws Exception {
@@ -115,41 +163,57 @@ public final class MineSkinRestorer {
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");
         conn.setRequestProperty("User-Agent", "MultiYggdrasilInjector/1.0");
-        conn.setConnectTimeout(3000);
-        conn.setReadTimeout(8000);
-
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(reqBytes);
-            os.flush();
-        }
-
-        int code = conn.getResponseCode();
-        if (code == 200) {
-            String respBody;
-            try (InputStream in = conn.getInputStream()) {
-                respBody = new String(readAllBytes(in), StandardCharsets.UTF_8);
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
+        try {
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(reqBytes);
+                os.flush();
             }
-            Result result = parseResponse(respBody);
-            if (result != null) {
-                CACHE.put(skinImageUrl, result);
-                MultiYggdrasilInjector.log("INFO",
-                        "MineSkin restored skin: " + skinImageUrl + " -> textures.minecraft.net");
+
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                String respBody;
+                try (InputStream in = conn.getInputStream()) {
+                    respBody = new String(readAllBytes(in), StandardCharsets.UTF_8);
+                }
+                Result result = parseResponse(respBody);
+                if (result == null) {
+                    MultiYggdrasilInjector.log("WARNING", "MineSkin response did not contain signed textures for " + skinImageUrl);
+                }
+                return result;
             }
-            return result;
-        } else {
+
             String errBody = "";
             try (InputStream err = conn.getErrorStream()) {
-                if (err != null) errBody = new String(readAllBytes(err), StandardCharsets.UTF_8);
+                if (err != null) {
+                    errBody = new String(readAllBytes(err), StandardCharsets.UTF_8);
+                }
             } catch (Exception ignored) {}
+            if (code == 429) {
+                long wait = retryAfterMillis(conn.getHeaderField("Retry-After"));
+                rateLimitedUntil = System.currentTimeMillis() + wait;
+            }
             MultiYggdrasilInjector.log("WARNING",
                     "MineSkin API returned " + code + ": " + errBody);
             return null;
+        } finally {
+            conn.disconnect();
         }
+    }
+
+    private static long retryAfterMillis(String headerValue) {
+        long seconds;
+        try {
+            seconds = Long.parseLong(headerValue.trim());
+        } catch (NumberFormatException e) {
+            return RATE_LIMIT_DEFAULT_MS;
+        }
+        return Math.max(5000, Math.min(seconds * 1000, RATE_LIMIT_MAX_MS));
     }
 
     private static Result parseResponse(String json) {
         try {
-            // Minimal JSON parsing without relying on authlib-injector's JSONObject
             // Extract data.texture.value and data.texture.signature
             String dataTexture = extractJsonObject(json, "\"texture\"");
             if (dataTexture == null) return null;
@@ -240,19 +304,12 @@ public final class MineSkinRestorer {
     }
 
     private static byte[] readAllBytes(InputStream in) throws java.io.IOException {
-        byte[] buf = new byte[8192];
-        int total = 0;
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        byte[] tmp = new byte[8192];
         int n;
-        while ((n = in.read(buf, total, buf.length - total)) > 0) {
-            total += n;
-            if (total == buf.length) {
-                byte[] newBuf = new byte[buf.length * 2];
-                System.arraycopy(buf, 0, newBuf, 0, total);
-                buf = newBuf;
-            }
+        while ((n = in.read(tmp)) > 0) {
+            buf.write(tmp, 0, n);
         }
-        byte[] result = new byte[total];
-        System.arraycopy(buf, 0, result, 0, total);
-        return result;
+        return buf.toByteArray();
     }
 }
