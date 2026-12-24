@@ -161,16 +161,17 @@ public class MultiSourceQueryUUIDsFilter implements URLFilter {
         String request = JSONArray.toJSONString(Collections.singletonList(name));
         UpstreamClient.Result response = http.post(
                 source.getProfilesRoot() + PROFILE_LOOKUP_PATH, request.getBytes(UTF_8), CONTENT_TYPE_JSON);
-        if (response.status == 204 || response.status == 404 || response.status == 400) {
+        if (response.status == 204 || response.status == 400) {
             // 400: the name is not valid for this source at all, so it cannot be registered there
             return SourceRouter.Answer.notFound();
         }
         if (response.status != 200) {
+            // not 404 as "unknown player": a lookup that gets a 404 is pointed at the wrong
+            // endpoint, and "nobody has this player" would be cached by the game as a fact
             MultiYggdrasilInjector.log("WARNING", "UUID query [" + name + "] on [" + source.getName()
-                    + "] returned HTTP " + response.status);
+                    + "] at " + source.getProfilesRoot() + PROFILE_LOOKUP_PATH + " returned HTTP " + response.status);
             return SourceRouter.Answer.invalid();
         }
-
         try {
             Object parsed = new JSONParser().parse(response.body);
             if (parsed instanceof JSONArray) {

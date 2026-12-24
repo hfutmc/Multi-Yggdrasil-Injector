@@ -31,7 +31,9 @@ public class BlessingSkinYggdrasilSource extends BaseYggdrasilSource {
 
     @Override
     public String getProfilesRoot() {
-        return apiRoot + "profiles";
+        // the Yggdrasil spec puts the name lookup at {apiRoot}/api/profiles/minecraft;
+        // {apiRoot}/profiles/profiles/minecraft (what "profiles" here used to give) is a 404
+        return apiRoot + "api";
     }
 
     /**
