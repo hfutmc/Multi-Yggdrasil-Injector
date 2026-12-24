@@ -37,16 +37,21 @@ sourceSets {
 dependencies {
     implementation 'org.ow2.asm:asm:9.6'
     implementation files('libs/authlib-injector-1.2.8.jar')
-    compileOnly 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
+    // Only the velocity source set needs velocity-api (Java 17), see the note on compileJava
     velocityImplementation 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
     // Gradle 9+ no longer puts the launcher on the test runtime classpath by itself
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
-// Main source: Java 8 bytecode (compatible with Java 8+ VMs)
+// Main source: Java 8 bytecode and API. The agent also runs on the Java 8 of 1.7.10-1.16.5
+// servers. `release` makes javac check every call against the API of Java 8, not only produce
+// Java 8 bytecode: a call to a newer API would otherwise compile and fail on such a server.
+// It also has Gradle resolve the classpath for Java 8, so nothing that needs a newer Java
+// (velocity-api) may be a dependency of main.
 tasks.named('compileJava', JavaCompile) {
-    options.compilerArgs += ['-source', '8', '-target', '8']
+    options.release = 8
+    options.compilerArgs += ['-Xlint:-options'] // "source value 8 is obsolete" is expected
     options.deprecation = true
 }
 
