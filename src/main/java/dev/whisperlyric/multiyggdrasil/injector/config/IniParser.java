@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -27,7 +28,8 @@ public class IniParser {
     }
 
     private static Map<String, Map<String, String>> parseReader(BufferedReader reader) throws IOException {
-        Map<String, Map<String, String>> result = new HashMap<>();
+        // Insertion order, so sections keep the order they appear in the file
+        Map<String, Map<String, String>> result = new LinkedHashMap<>();
         String currentSection = null;
         String line;
         int lineNumber = 0;
