@@ -14,15 +14,29 @@ public class YggdrasilConfig {
     private static final Path CONFIG_PATH = Paths.get("config", "multi-yggdrasil.ini");
 
     private final List<BaseYggdrasilSource> sources;
+    private final Settings settings;
 
     public YggdrasilConfig(List<BaseYggdrasilSource> sources) {
+        this(sources, Settings.getDefault());
+    }
+
+    public YggdrasilConfig(List<BaseYggdrasilSource> sources, Settings settings) {
         this.sources = new ArrayList<>(sources);
         // Stable sort: sources sharing an ordinal keep the order they have in the config file
         Collections.sort(this.sources);
+        this.settings = settings;
     }
 
     public List<BaseYggdrasilSource> getSources() {
         return sources;
+    }
+
+    /**
+     * Returns the global options.
+     * @return the global options
+     */
+    public Settings getSettings() {
+        return settings;
     }
 
     /**
