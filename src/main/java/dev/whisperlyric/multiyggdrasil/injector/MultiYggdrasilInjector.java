@@ -20,12 +20,14 @@ import java.util.HashSet;
 import java.util.List;
 
 import dev.whisperlyric.multiyggdrasil.injector.config.BaseYggdrasilSource;
+import dev.whisperlyric.multiyggdrasil.injector.config.Settings;
 import dev.whisperlyric.multiyggdrasil.injector.config.YggdrasilConfig;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.FallbackProxyFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryProfileFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryUUIDsFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceSessionFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceURLRedirector;
+import dev.whisperlyric.multiyggdrasil.injector.httpd.SourceRouter;
 import dev.whisperlyric.multiyggdrasil.injector.transform.UnpackTexturesTransformUnit;
 import moe.yushi.authlibinjector.httpd.*;
 import moe.yushi.authlibinjector.transform.ClassTransformer;
@@ -64,8 +66,18 @@ public final class MultiYggdrasilInjector {
         // Load MultiYggdrasil config
         YggdrasilConfig config = loadConfig();
         List<BaseYggdrasilSource> sources = config.getSources();
-        log("INFO", "Successfully loaded " + sources.size() + " sources from config");
+        Settings settings = config.getSettings();
 
+        StringBuilder sourceList = new StringBuilder();
+        for (BaseYggdrasilSource source : sources) {
+            if (sourceList.length() > 0) {
+                sourceList.append(", ");
+            }
+            sourceList.append(source.getName());
+        }
+        log("INFO", "Loaded " + sources.size() + " source(s) in priority order: " + sourceList);
+
+        SourceRouter router = new SourceRouter(sources, settings);
         MultiSourceURLRedirector redirector = new MultiSourceURLRedirector(sources.get(0));
 
         // Build the URLFilter chain:
@@ -74,7 +86,7 @@ public final class MultiYggdrasilInjector {
         List<URLFilter> filters = new ArrayList<>();
 
         // 1. Multi-source session filter: hasJoined & join across all sources
-        filters.add(new MultiSourceSessionFilter(sources));
+        filters.add(new MultiSourceSessionFilter(router, settings.isSkinRestore()));
 
         // 2. Multi-source profile query: query ALL sources, merge properties
         filters.add(new MultiSourceQueryProfileFilter(sources));
@@ -97,7 +109,7 @@ public final class MultiYggdrasilInjector {
         // 8. Everything the filters above don't recognise goes to the first source, with
         // timeouts. Must stay last: it keeps such requests away from URLProcessor's own
         // reverse proxy, which waits on the upstream without any timeout.
-        filters.add(new FallbackProxyFilter(redirector, config.getSettings()));
+        filters.add(new FallbackProxyFilter(redirector, settings));
 
         // Add Mojang public key to YggdrasilKeyTransformUnit so PublickeysFilter
         // returns non-empty keys for MC 1.21's YggdrasilServicesKeyInfo

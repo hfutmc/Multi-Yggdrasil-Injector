@@ -3,14 +3,13 @@ package dev.whisperlyric.multiyggdrasil.injector.httpd;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static moe.yushi.authlibinjector.util.IOUtils.CONTENT_TYPE_JSON;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URI;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
-import java.util.regex.Matcher;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 import dev.whisperlyric.multiyggdrasil.injector.MultiYggdrasilInjector;
@@ -24,20 +23,29 @@ import moe.yushi.authlibinjector.internal.fi.iki.elonen.Status;
 import moe.yushi.authlibinjector.internal.org.json.simple.JSONArray;
 import moe.yushi.authlibinjector.internal.org.json.simple.JSONObject;
 import moe.yushi.authlibinjector.internal.org.json.simple.parser.JSONParser;
+import moe.yushi.authlibinjector.util.UUIDUtils;
 
 /**
- * Multi-source session filter that intercepts hasJoined and join endpoints,
- * trying each configured Yggdrasil source in ordinal order.
+ * Multi-source session filter that intercepts hasJoined and join endpoints.
+ * <p>
+ * hasJoined is routed through {@link SourceRouter}: the player's source is remembered after
+ * the first successful login, and otherwise every source is asked concurrently, so a slow or
+ * dead source never delays players of the others. Join tries the sources in priority order,
+ * because each attempt has a side effect upstream.
  */
 public class MultiSourceSessionFilter implements URLFilter {
 
     private static final Pattern HASJOINED_PATH = Pattern.compile("^/session/minecraft/hasJoined$");
     private static final Pattern JOIN_PATH = Pattern.compile("^/session/minecraft/join$");
 
-    private final List<BaseYggdrasilSource> sources;
+    private final SourceRouter router;
+    private final UpstreamClient http;
+    private final boolean skinRestore;
 
-    public MultiSourceSessionFilter(List<BaseYggdrasilSource> sources) {
-        this.sources = sources;
+    public MultiSourceSessionFilter(SourceRouter router, boolean skinRestore) {
+        this.router = router;
+        this.http = router.getHttp();
+        this.skinRestore = skinRestore;
     }
 
     @Override
@@ -48,13 +56,11 @@ public class MultiSourceSessionFilter implements URLFilter {
     @Override
     public Optional<Response> handle(URLProcessor urlProcessor, String domain, String path, IHTTPSession session) {
         if (domain.equals("sessionserver.mojang.com")) {
-            Matcher m = HASJOINED_PATH.matcher(path);
-            if (m.find() && session.getMethod().equals("GET")) {
+            if (HASJOINED_PATH.matcher(path).find() && session.getMethod().equals("GET")) {
                 return handleHasJoined(session);
             }
         } else if (domain.equals("authserver.mojang.com")) {
-            Matcher m = JOIN_PATH.matcher(path);
-            if (m.find() && session.getMethod().equals("POST")) {
+            if (JOIN_PATH.matcher(path).find() && session.getMethod().equals("POST")) {
                 return handleJoin(session);
             }
         }
@@ -63,105 +69,93 @@ public class MultiSourceSessionFilter implements URLFilter {
 
     private Optional<Response> handleHasJoined(IHTTPSession session) {
         String queryString = session.getQueryParameterString();
-        if (queryString == null) {
+        String username = firstParameter(session, "username");
+        if (queryString == null || username == null || username.isEmpty()) {
             return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
         }
 
-        for (BaseYggdrasilSource source : sources) {
-            String sessionRoot = source.getSessionRoot();
-            String urlStr = sessionRoot + "/session/minecraft/hasJoined?" + queryString;
+        SourceRouter.Result<String> joined = router.lookup(SourceRouter.nameKey(username), false,
+                source -> hasJoined(source, queryString));
 
-            try {
-                HttpURLConnection conn = (HttpURLConnection) new URI(urlStr).toURL().openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-
-                int code = conn.getResponseCode();
-                if (code == 200) {
-                    try (InputStream in = conn.getInputStream()) {
-                        byte[] body = readAllBytes(in);
-                        String respBody = new String(body, UTF_8);
-                        String playerId = extractJsonString(respBody, "id");
-                        String playerName = extractJsonString(respBody, "name");
-                        boolean hasTextures = respBody.contains("\"textures\"");
-
-                        // Restore non-Mojang skins via MineSkin.org
-                        String restored = stripTextureSignatures(respBody);
-                        if (!restored.equals(respBody)) {
-                            hasTextures = restored.contains("\"textures\"");
-                            respBody = restored;
-                        }
-
-                        MultiYggdrasilInjector.log("INFO",
-                                "hasJoined OK [" + source.getName() + "] player=" + playerName
-                                + " uuid=" + playerId + " hasTextures=" + hasTextures);
-
-                        String modified = injectProfileActions(respBody);
-                        return Optional.of(
-                                Response.newFixedLength(Status.OK, CONTENT_TYPE_JSON, modified));
-                    }
-                } else if (code != 204) {
-                    MultiYggdrasilInjector.log("WARNING",
-                            "hasJoined [" + source.getName() + "] code=" + code);
-                }
-                conn.disconnect();
-            } catch (Exception e) {
-                MultiYggdrasilInjector.log("WARNING",
-                        "hasJoined error [" + source.getName() + "]: " + e.getMessage());
+        if (!joined.value().isPresent()) {
+            if (joined.isComplete()) {
+                MultiYggdrasilInjector.log("INFO", "hasJoined: " + username + " has not joined on any source");
+                return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
             }
+            // At least one source could not be asked or did not answer:
+            // report "unavailable" rather than "not joined"
+            MultiYggdrasilInjector.log("WARNING", "hasJoined: " + username + " could not be verified, a source did not answer");
+            return Optional.of(Response.newFixedLength(Status.SERVICE_UNAVAILABLE, null, null));
         }
 
-        return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
+        String json = joined.value().get();
+        // also remember the player by UUID, so that a later profile query for them is a single request
+        UUID profileId = profileId(json);
+        if (profileId != null && joined.source().isPresent()) {
+            router.remember(SourceRouter.uuidKey(profileId), joined.source().get());
+        }
+
+        json = restoreTextures(json);
+        MultiYggdrasilInjector.log("INFO", "hasJoined OK player=" + username
+                + " hasTextures=" + json.contains("\"textures\""));
+        return Optional.of(Response.newFixedLength(Status.OK, CONTENT_TYPE_JSON, injectProfileActions(json)));
     }
 
     private Optional<Response> handleJoin(IHTTPSession session) {
         // Read the join request body
         byte[] joinBody;
         try {
-            joinBody = readAllBytes(session.getInputStream());
+            InputStream in = session.getInputStream();
+            if (in == null) {
+                return Optional.of(Response.newFixedLength(Status.FORBIDDEN, null, null));
+            }
+            joinBody = readAll(in);
         } catch (IOException e) {
             return Optional.of(Response.newFixedLength(Status.FORBIDDEN, null, null));
         }
 
-        String joinBodyStr = new String(joinBody, UTF_8);
-
-        for (BaseYggdrasilSource source : sources) {
-            String sessionRoot = source.getSessionRoot();
-            String urlStr = sessionRoot + "/session/minecraft/join";
-
-            try {
-                HttpURLConnection conn = (HttpURLConnection) new URI(urlStr).toURL().openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                conn.getOutputStream().write(joinBody);
-                conn.getOutputStream().flush();
-
-                int code = conn.getResponseCode();
-                conn.disconnect();
-                if (code == 204) {
-                    MultiYggdrasilInjector.log("INFO", "join OK [" + source.getName() + "]");
-                    return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
-                } else if (code != 400 && code != 403) {
-                    MultiYggdrasilInjector.log("WARNING",
-                            "join [" + source.getName() + "] code=" + code);
-                }
-            } catch (Exception e) {
-                MultiYggdrasilInjector.log("WARNING",
-                        "join error [" + source.getName() + "]: " + e.getMessage());
-            }
+        SourceRouter.Result<Boolean> joined = router.firstMatch(source -> join(source, joinBody));
+        if (joined.value().isPresent()) {
+            return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
         }
+        return Optional.of(Response.newFixedLength(
+                joined.isComplete() ? Status.FORBIDDEN : Status.SERVICE_UNAVAILABLE, null, null));
+    }
 
-        return Optional.of(Response.newFixedLength(Status.FORBIDDEN, null, null));
+    /** Asks one source whether the player has joined; a match is the raw Yggdrasil response body. */
+    private SourceRouter.Answer<String> hasJoined(BaseYggdrasilSource source, String queryString) throws IOException {
+        UpstreamClient.Result response = http.get(source.getSessionRoot() + "/session/minecraft/hasJoined?" + queryString);
+        if (response.status == 200 && !response.body.isEmpty()) {
+            return SourceRouter.Answer.found(response.body);
+        }
+        if (response.status == 204 || response.status == 400 || response.status == 404) {
+            // 400: the source rejects the request itself (e.g. a username it would never register),
+            // so it cannot have a session for this player either
+            return SourceRouter.Answer.notFound();
+        }
+        MultiYggdrasilInjector.log("WARNING", "hasJoined [" + source.getName() + "] returned HTTP " + response.status);
+        return SourceRouter.Answer.invalid();
+    }
+
+    /** Forwards the join request to one source. */
+    private SourceRouter.Answer<Boolean> join(BaseYggdrasilSource source, byte[] joinBody) throws IOException {
+        UpstreamClient.Result response = http.post(source.getSessionRoot() + "/session/minecraft/join", joinBody, CONTENT_TYPE_JSON);
+        if (response.status == 204) {
+            MultiYggdrasilInjector.log("INFO", "join OK [" + source.getName() + "]");
+            return SourceRouter.Answer.found(Boolean.TRUE);
+        }
+        if (response.status == 400 || response.status == 403) {
+            // the player does not belong to this source; moving on to the next is the normal case
+            return SourceRouter.Answer.notFound();
+        }
+        MultiYggdrasilInjector.log("WARNING", "join [" + source.getName() + "] returned HTTP " + response.status);
+        return SourceRouter.Answer.invalid();
     }
 
     /**
      * Injects "profileActions":[] into the hasJoined response for MC 1.21+ compatibility.
      * MC 1.21's HasJoinedMinecraftServerResponse codec requires this field.
-     * 
+     *
      * In standalone mode, the top-level "name" field is stripped — MC 1.21+
      * clients don't expect it at the profile level. In Velocity mode, "name"
      * is preserved because Velocity needs it to map the GameProfile to the
@@ -180,136 +174,95 @@ public class MultiSourceSessionFilter implements URLFilter {
     }
 
     /**
-     * Extract a JSON string value by key. Returns null if key not found.
+     * Replaces a skin not hosted by Mojang with the Mojang-signed copy MineSkin generates for
+     * it. Waits for the copy, for up to 8 seconds.
      */
-    private static String extractJsonString(String json, String key) {
-        String pattern = "\"" + key + "\"";
-        int keyIdx = json.indexOf(pattern);
-        if (keyIdx < 0) return null;
-        int colon = json.indexOf(':', keyIdx + pattern.length());
-        if (colon < 0) return null;
-        int valStart = json.indexOf('"', colon + 1);
-        if (valStart < 0) return null;
-        StringBuilder val = new StringBuilder();
-        for (int i = valStart + 1; i < json.length(); i++) {
-            char c = json.charAt(i);
-            if (c == '\\' && i + 1 < json.length()) {
-                val.append(json.charAt(i + 1));
-                i++;
-            } else if (c == '"') {
-                break;
-            } else {
-                val.append(c);
-            }
+    private String restoreTextures(String json) {
+        if (!skinRestore) {
+            return json;
         }
-        return val.toString();
-    }
-
-    /**
-     * Restores cross-source skins by submitting them to MineSkin.org and
-     * replacing the textures property with a Mojang-signed version whose
-     * URL points to {@code textures.minecraft.net}.
-     * <p>
-     * Only skin URLs from non-Mojang domains are restored. Capes are
-     * currently not preserved (MineSkin doesn't support capes).
-     */
-    static String stripTextureSignatures(String json) {
         try {
             JSONObject root = (JSONObject) new JSONParser().parse(json);
-            Object propsObj = root.get("properties");
-            if (!(propsObj instanceof JSONArray)) return json;
-            JSONArray properties = (JSONArray) propsObj;
+            JSONArray properties = (JSONArray) root.get("properties");
+            if (properties == null) {
+                return json;
+            }
             for (Object obj : properties) {
-                JSONObject prop = (JSONObject) obj;
-                if (!"textures".equals(prop.get("name"))) continue;
-                String value = (String) prop.get("value");
-                if (value == null) continue;
-
-                // Decode the Base64 textures payload to find the skin URL
-                String decoded = new String(Base64.getDecoder().decode(value), UTF_8);
-                String skinUrl = extractSkinUrl(decoded);
-                if (skinUrl == null) {
-                    MultiYggdrasilInjector.log("DEBUG", "No skin URL in textures, skipping restore");
+                JSONObject property = (JSONObject) obj;
+                if (!"textures".equals(property.get("name"))) {
                     continue;
                 }
-
-                // Only restore skins from non-Mojang domains
-                if (MineSkinRestorer.isMojangDomain(skinUrl)) {
-                    MultiYggdrasilInjector.log("DEBUG",
-                            "Skin URL is Mojang domain, skipping restore: " + skinUrl);
-                    continue;
+                String skinUrl = extractSkinUrl((String) property.get("value"));
+                if (skinUrl == null || MineSkinRestorer.isMojangDomain(skinUrl)) {
+                    return json;
                 }
 
-                MultiYggdrasilInjector.log("INFO",
-                        "Restoring non-Mojang skin via MineSkin: " + skinUrl);
-
-                // Call MineSkin API (synchronous, blocks briefly)
                 MineSkinRestorer.Result result;
                 try {
                     result = MineSkinRestorer.restore(skinUrl).get(8, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (java.util.concurrent.TimeoutException e) {
-                    MultiYggdrasilInjector.log("WARNING",
-                            "MineSkin restore timed out for: " + skinUrl);
-                    // Remove textures so login isn't blocked
-                    properties.remove(prop);
-                    return root.toJSONString();
+                } catch (Exception e) {
+                    result = null;
                 }
-
                 if (result == null) {
-                    MultiYggdrasilInjector.log("WARNING",
-                            "MineSkin restore returned null for: " + skinUrl);
-                    // Remove textures entirely so the player can at least log in
-                    // without a skin, rather than getting stuck with a non-Mojang URL
-                    properties.remove(prop);
+                    properties.remove(property);
                     return root.toJSONString();
                 }
-
-                // Replace the textures property with the Mojang-signed version
-                prop.put("value", result.value);
-                prop.put("signature", result.signature);
-                MultiYggdrasilInjector.log("INFO",
-                        "Successfully restored skin via MineSkin: " + skinUrl);
-
+                property.put("value", result.value);
+                property.put("signature", result.signature);
                 return root.toJSONString();
             }
+            return json;
         } catch (Exception e) {
-            MultiYggdrasilInjector.log("WARNING",
-                    "Failed to restore textures: " + e.getMessage());
+            MultiYggdrasilInjector.log("WARNING", "Failed to process textures: " + e.getMessage());
+            return json;
         }
-        return json;
     }
 
-    /**
-     * Extracts the SKIN URL from a Base64-decoded textures JSON payload.
-     * Returns null if no skin URL is found.
-     */
-    private static String extractSkinUrl(String decodedJson) {
+    /** The "id" of a hasJoined response, or null if it can't be read. */
+    static UUID profileId(String json) {
         try {
-            JSONObject payload = (JSONObject) new JSONParser().parse(decodedJson);
-            JSONObject textures = (JSONObject) payload.get("textures");
-            if (textures == null) return null;
-            JSONObject skin = (JSONObject) textures.get("SKIN");
-            if (skin == null) return null;
-            return (String) skin.get("url");
+            Object id = ((JSONObject) new JSONParser().parse(json)).get("id");
+            if (id == null) {
+                return null;
+            }
+            String raw = id.toString().trim();
+            return raw.length() == 36 ? UUID.fromString(raw) : UUIDUtils.fromUnsignedUUID(raw);
         } catch (Exception e) {
             return null;
         }
     }
 
-    private static byte[] readAllBytes(InputStream in) throws IOException {
-        byte[] buf = new byte[8192];
-        int total = 0;
-        int n;
-        while ((n = in.read(buf, total, buf.length - total)) > 0) {
-            total += n;
-            if (total == buf.length) {
-                byte[] newBuf = new byte[buf.length * 2];
-                System.arraycopy(buf, 0, newBuf, 0, total);
-                buf = newBuf;
+    /**
+     * Extracts the SKIN URL from a Base64-encoded textures property value.
+     * Returns null if there is no skin.
+     */
+    static String extractSkinUrl(String texturesValue) {
+        try {
+            String decoded = new String(Base64.getDecoder().decode(texturesValue), UTF_8);
+            JSONObject payload = (JSONObject) new JSONParser().parse(decoded);
+            JSONObject textures = (JSONObject) payload.get("textures");
+            if (textures == null) {
+                return null;
             }
+            JSONObject skin = (JSONObject) textures.get("SKIN");
+            return skin == null ? null : (String) skin.get("url");
+        } catch (Exception e) {
+            return null;
         }
-        byte[] result = new byte[total];
-        System.arraycopy(buf, 0, result, 0, total);
-        return result;
+    }
+
+    private static String firstParameter(IHTTPSession session, String name) {
+        List<String> values = session.getParameters().get(name);
+        return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
     }
 }
