@@ -11,7 +11,7 @@ import dev.whisperlyric.multiyggdrasil.injector.MultiYggdrasilInjector;
 @Plugin(
     id = "multi-yggdrasil",
     name = "MultiYggdrasil Injector",
-    version = "1.0.2",
+    version = "1.0.3",
     description = "Multi-source Yggdrasil auth companion (requires -javaagent)",
     authors = {"whisperlyric"}
 )

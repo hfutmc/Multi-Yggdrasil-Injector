@@ -78,7 +78,7 @@ MineSkinRestorer (后台生成皮肤副本)
 
 [CI](.github/workflows/build.yml) 做的是同一件事：从官方地址下载 Gradle 和 authlib-injector（并校验 SHA-256），跑测试，上传 jar。仓库里的 wrapper 指向阿里云镜像，方便国内本地构建；CI 上会临时换成官方源。
 
-产物：`build/libs/MultiYggdrasilInjector-1.0.2.jar`
+产物：`build/libs/MultiYggdrasilInjector-1.0.3.jar`
 
 ### 配置
 
@@ -110,7 +110,7 @@ ordinal = 1
 **独立服（Forge / Fabric / Spigot / Paper）：**
 
 ```bash
-java -javaagent:MultiYggdrasilInjector-1.0.2.jar -jar server.jar nogui
+java -javaagent:MultiYggdrasilInjector-1.0.3.jar -jar server.jar nogui
 ```
 
 服务端需保持 `online-mode=true`。
@@ -125,7 +125,7 @@ java -javaagent:MultiYggdrasilInjector-1.0.2.jar -jar server.jar nogui
 2. 在 Velocity 启动参数中添加 `-javaagent`（字节码转换 + 多源认证）
 
 ```bash
-java -javaagent:plugins/MultiYggdrasilInjector-1.0.2.jar -jar velocity.jar
+java -javaagent:plugins/MultiYggdrasilInjector-1.0.3.jar -jar velocity.jar
 ```
 
 配置文件放在 Velocity 根目录的 `config/multi-yggdrasil.ini`（首次运行自动生成）。
