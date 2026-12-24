@@ -1,8 +1,10 @@
 package dev.whisperlyric.multiyggdrasil.injector.transform;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 
-import dev.whisperlyric.multiyggdrasil.injector.MultiYggdrasilInjector;
 import moe.yushi.authlibinjector.internal.org.objectweb.asm.ClassVisitor;
 import moe.yushi.authlibinjector.internal.org.objectweb.asm.MethodVisitor;
 import moe.yushi.authlibinjector.internal.org.objectweb.asm.Opcodes;
@@ -10,11 +12,20 @@ import moe.yushi.authlibinjector.transform.TransformContext;
 import moe.yushi.authlibinjector.transform.TransformUnit;
 
 /**
- * Cross-version transform unit that (1) makes the texture-domain check
- * always return {@code true}, and (2) adds diagnostic logging to
- * {@code unpackTextures} to trace whether and with what result it is called.
+ * Cross-version transform unit that makes authlib's texture-domain check always return
+ * {@code true}, so that external skin hosts are never rejected, whatever authlib version
+ * is in use. The check moved between authlib versions:
+ * <ul>
+ * <li>before authlib 10: a static method on YggdrasilMinecraftSessionService / TextureUrlChecker;</li>
+ * <li>authlib 10 and later: an instance method on MinecraftServicesDiscoveryService.</li>
+ * </ul>
  */
 public class UnpackTexturesTransformUnit implements TransformUnit {
+
+    private static final Set<String> TARGET_CLASSES = new HashSet<>(Arrays.asList(
+            "com.mojang.authlib.yggdrasil.YggdrasilMinecraftSessionService",
+            "com.mojang.authlib.yggdrasil.TextureUrlChecker",
+            "com.mojang.authlib.services.MinecraftServicesDiscoveryService"));
 
     @Override
     public Optional<ClassVisitor> transform(
@@ -23,8 +34,7 @@ public class UnpackTexturesTransformUnit implements TransformUnit {
             ClassVisitor writer,
             TransformContext ctx) {
 
-        if (!"com.mojang.authlib.yggdrasil.YggdrasilMinecraftSessionService".equals(className)
-                && !"com.mojang.authlib.yggdrasil.TextureUrlChecker".equals(className)) {
+        if (!TARGET_CLASSES.contains(className)) {
             return Optional.empty();
         }
 
@@ -34,67 +44,23 @@ public class UnpackTexturesTransformUnit implements TransformUnit {
                     int access, String name, String desc,
                     String signature, String[] exceptions) {
 
-                // Patch: isAllowedTextureDomain / isWhitelistedDomain → return true
-                if ((Opcodes.ACC_STATIC & access) != 0
-                        && "(Ljava/lang/String;)Z".equals(desc)
-                        && ("isAllowedTextureDomain".equals(name)
-                            || "isWhitelistedDomain".equals(name))) {
-
+                // Patch: isAllowedTextureDomain / isWhitelistedDomain → return true.
+                // Static in older authlib, an instance method in newer; the argument is ignored either way.
+                if (("isAllowedTextureDomain".equals(name) || "isWhitelistedDomain".equals(name))
+                        && "(Ljava/lang/String;)Z".equals(desc)) {
                     ctx.markModified();
                     MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
                     mv.visitCode();
                     mv.visitInsn(Opcodes.ICONST_1);
                     mv.visitInsn(Opcodes.IRETURN);
-                    mv.visitMaxs(1, 1);
+                    mv.visitMaxs(-1, -1);
                     mv.visitEnd();
                     return null;
-                }
-
-                // Inject diagnostic logging at the entry of unpackTextures
-                if ("unpackTextures".equals(name)
-                        && "(Lcom/mojang/authlib/properties/Property;)Lcom/mojang/authlib/minecraft/MinecraftProfileTextures;".equals(desc)) {
-
-                    ctx.markModified();
-                    MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
-                    return new MethodVisitor(Opcodes.ASM9, mv) {
-                        @Override
-                        public void visitCode() {
-                            super.visitCode();
-                            // Push the Property argument (local var 1, local 0 = this)
-                            mv.visitVarInsn(Opcodes.ALOAD, 1);
-                            mv.visitMethodInsn(Opcodes.INVOKESTATIC,
-                                    "dev/whisperlyric/multiyggdrasil/injector/transform/UnpackTexturesTransformUnit",
-                                    "logUnpackCalled",
-                                    "(Ljava/lang/Object;)V",
-                                    false);
-                        }
-                    };
                 }
 
                 return super.visitMethod(access, name, desc, signature, exceptions);
             }
         });
-    }
-
-    public static void logUnpackCalled(Object property) {
-        try {
-            if (property == null) {
-                MultiYggdrasilInjector.log("DEBUG",
-                        "unpackTextures called with null Property");
-                return;
-            }
-            String value = (String) property.getClass()
-                    .getMethod("getValue").invoke(property);
-            boolean hasSkin = value != null && value.contains("SKIN");
-            boolean hasCape = value != null && value.contains("CAPE");
-            MultiYggdrasilInjector.log("DEBUG",
-                    "unpackTextures called | hasSkin=" + hasSkin
-                    + " hasCape=" + hasCape
-                    + " valueLen=" + (value != null ? value.length() : 0));
-        } catch (Exception e) {
-            MultiYggdrasilInjector.log("WARNING",
-                    "logUnpackCalled error: " + e.getMessage());
-        }
     }
 
     @Override

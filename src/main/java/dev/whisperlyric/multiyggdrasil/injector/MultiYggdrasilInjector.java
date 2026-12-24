@@ -170,10 +170,9 @@ public final class MultiYggdrasilInjector {
         transformer.units.add(new ConstantURLTransformUnit(urlProcessor));
         transformer.units.add(new ConcatenateURLTransformUnit());
         transformer.units.add(new CitizensTransformer());
-        // Cross-version bypass: remove the domain-validation loop inside
-        // YggdrasilMinecraftSessionService.unpackTextures so that external
-        // skin hosts (skin.mualliance.ltd, littleskin.cn, etc.) are never
-        // rejected regardless of authlib version.
+        // Skin hosts: remove the domain validation inside authlib so that external
+        // skin hosts (skin.mualliance.ltd, littleskin.cn, etc.) are never rejected
+        // regardless of authlib version.
         transformer.units.add(new UnpackTexturesTransformUnit());
         // Give authlib room to wait for the local proxy (its own 5s is too tight for
         // consulting several sources); 0 in the config keeps authlib's value
