@@ -16,77 +16,56 @@ import java.util.Map;
 public class ConfigAgent {
 
     /**
-     * 解析配置文件
-     * @param configPath 配置文件路径
-     * @return 配置对象
+     * Parses the config file
+     * @param configPath the config file
+     * @return the config
+     * @throws IOException if the file cannot be read, or names no usable source
+     * @throws IllegalArgumentException if the file is malformed
      */
-    public static YggdrasilConfig parse(Path configPath) {
+    public static YggdrasilConfig parse(Path configPath) throws IOException {
         Map<String, Map<String, String>> configRaw;
-
-        // 尝试读取配置文件
-        try {
-            if (!Files.exists(configPath)) {
-                configRaw = loadFromClasspath();
-                createConfigFromClasspath(configPath);
-            } else {
-                configRaw = IniParser.parseRaw(configPath);
-            }
-
-            // 如果配置为空，使用默认配置
-            if (configRaw != null && configRaw.isEmpty()) {
-                MultiYggdrasilInjector.log("WARNING", "Config file is empty, using default config");
-                return new YggdrasilConfig(new ArrayList<>());
-            }
-
-        } catch (IOException | IllegalArgumentException e) {
-            MultiYggdrasilInjector.log("WARNING", "Cannot load config: " + e.getMessage());
-            return new YggdrasilConfig(new ArrayList<>());
+        // No file yet: start from the bundled default, and write it out to be edited
+        if (!Files.exists(configPath)) {
+            configRaw = IniParser.parseRaw(readDefaultConfig());
+            createConfigFromClasspath(configPath);
+        } else {
+            configRaw = IniParser.parseRaw(configPath);
         }
 
         // 解析配置
         List<BaseYggdrasilSource> sources = new ArrayList<>();
-        if (configRaw != null) {
-            for (Map.Entry<String, Map<String, String>> entry : configRaw.entrySet()) {
-                String name = entry.getKey();
-                Map<String, String> config = entry.getValue();
-
-                try {
-                    BaseYggdrasilSource source = parseSource(name, config);
-                    if (source != null) {
-                        sources.add(source);
-                    }
-                } catch (Exception e) {
-                    MultiYggdrasilInjector.log("WARNING", "Failed to parse source '" + name + "': " + e.getMessage());
+        for (Map.Entry<String, Map<String, String>> entry : configRaw.entrySet()) {
+            String name = entry.getKey();
+            try {
+                BaseYggdrasilSource source = parseSource(name, entry.getValue());
+                if (source != null) {
+                    sources.add(source);
                 }
+            } catch (Exception e) {
+                MultiYggdrasilInjector.log("WARNING", "Failed to parse source '" + name + "': " + e.getMessage());
             }
         }
 
-        // 如果没有解析到任何源，使用默认配置
+        // Without a single source nobody can log in: fail here rather than start such a proxy
         if (sources.isEmpty()) {
-            MultiYggdrasilInjector.log("WARNING", "No valid sources found");
-            return new YggdrasilConfig(new ArrayList<>());
+            throw new IOException("No valid Yggdrasil source found in " + configPath
+                    + " (see the warnings above); fix the file, or delete it to regenerate the default one");
         }
 
-        MultiYggdrasilInjector.log("INFO", "Successfully loaded " + sources.size() + " sources from config");
         return new YggdrasilConfig(sources);
     }
 
     /**
-     * 从 classpath 资源加载配置
-     * @return 解析后的配置，如果无法加载则返回 null
+     * Reads the bundled default config
+     * @return the content of the default config
+     * @throws IOException if the resource is missing or cannot be read
      */
-    private static Map<String, Map<String, String>> loadFromClasspath() {
+    private static String readDefaultConfig() throws IOException {
         try (java.io.InputStream in = ConfigAgent.class.getResourceAsStream("/multi-yggdrasil.ini")) {
             if (in == null) {
-                return null;
+                throw new IOException("Default config '/multi-yggdrasil.ini' is missing from the jar");
             }
-            // Read into string and parse with IniParser
-            byte[] bytes = readAllBytes(in);
-            String content = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
-            return IniParser.parseRaw(content);
-        } catch (IOException e) {
-            MultiYggdrasilInjector.log("WARNING", "Failed to load config from classpath: " + e.getMessage());
-            return null;
+            return new String(readAllBytes(in), java.nio.charset.StandardCharsets.UTF_8);
         }
     }
 

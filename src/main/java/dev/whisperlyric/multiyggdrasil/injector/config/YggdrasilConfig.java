@@ -1,5 +1,6 @@
 package dev.whisperlyric.multiyggdrasil.injector.config;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -16,11 +17,20 @@ public class YggdrasilConfig {
 
     public YggdrasilConfig(List<BaseYggdrasilSource> sources) {
         this.sources = new ArrayList<>(sources);
+        // Stable sort: sources sharing an ordinal keep the order they have in the config file
         Collections.sort(this.sources);
     }
 
     public List<BaseYggdrasilSource> getSources() {
         return sources;
+    }
+
+    /**
+     * Returns the path of the config file.
+     * @return the config file's path
+     */
+    public static Path getConfigPath() {
+        return CONFIG_PATH;
     }
 
     /**
@@ -45,7 +55,14 @@ public class YggdrasilConfig {
         return domains;
     }
 
-    public static YggdrasilConfig load() {
+    /**
+     * Loads the config file. A missing file is first created from the bundled default.
+     *
+     * @return the config
+     * @throws IOException if the file cannot be read, or names no usable source
+     * @throws IllegalArgumentException if the file is malformed
+     */
+    public static YggdrasilConfig load() throws IOException {
         return ConfigAgent.parse(CONFIG_PATH);
     }
 
