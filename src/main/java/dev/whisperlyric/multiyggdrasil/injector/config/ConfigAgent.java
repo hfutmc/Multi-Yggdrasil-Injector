@@ -32,6 +32,8 @@ public class ConfigAgent {
             configRaw = IniParser.parseRaw(configPath);
         }
 
+        Settings settings = Settings.parse(configRaw.remove(Settings.SECTION));
+
         // 解析配置
         List<BaseYggdrasilSource> sources = new ArrayList<>();
         for (Map.Entry<String, Map<String, String>> entry : configRaw.entrySet()) {
@@ -52,7 +54,7 @@ public class ConfigAgent {
                     + " (see the warnings above); fix the file, or delete it to regenerate the default one");
         }
 
-        return new YggdrasilConfig(sources);
+        return new YggdrasilConfig(sources, settings);
     }
 
     /**

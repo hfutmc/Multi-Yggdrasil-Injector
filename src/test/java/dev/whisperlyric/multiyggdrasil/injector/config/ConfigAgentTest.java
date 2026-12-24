@@ -1,6 +1,7 @@
 package dev.whisperlyric.multiyggdrasil.injector.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -33,9 +34,13 @@ class ConfigAgentTest {
     }
 
     @Test
-    void sourcesAreOrderedByOrdinal() throws IOException {
+    void sourcesAreOrderedByOrdinalAndTheSettingsSectionIsNotASource() throws IOException {
         Path file = write("a.ini", String.join("\n",
                 "# comment",
+                "[settings]",
+                "gameTimeoutMs = 15000",
+                "skinRestore = false",
+                "",
                 "[Mojang]",
                 "type = OFFICIAL",
                 "ordinal = 1",
@@ -50,6 +55,9 @@ class ConfigAgentTest {
         assertEquals("LittleSkin,Mojang", names(config.getSources()));
         assertEquals("https://littleskin.cn/api/yggdrasil/sessionserver",
                 config.getSources().get(0).getSessionRoot());
+        assertEquals(15000, config.getSettings().getGameTimeoutMs());
+        assertEquals(Settings.DEFAULT_CONNECT_TIMEOUT_MS, config.getSettings().getConnectTimeoutMs());
+        assertFalse(config.getSettings().isSkinRestore());
     }
 
     @Test
@@ -93,5 +101,6 @@ class ConfigAgentTest {
 
         assertEquals("MojangOfficial,LittleSkin", names(config.getSources()));
         assertTrue(Files.exists(file), "the default config should have been written for the user to edit");
+        assertEquals(Settings.getDefault().getGameTimeoutMs(), config.getSettings().getGameTimeoutMs());
     }
 }
