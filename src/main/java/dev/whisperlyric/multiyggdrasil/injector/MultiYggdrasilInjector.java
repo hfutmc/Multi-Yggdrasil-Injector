@@ -28,6 +28,7 @@ import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryUUIDsFilte
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceSessionFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceURLRedirector;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.SourceRouter;
+import dev.whisperlyric.multiyggdrasil.injector.transform.AuthlibTimeoutTransformUnit;
 import dev.whisperlyric.multiyggdrasil.injector.transform.UnpackTexturesTransformUnit;
 import moe.yushi.authlibinjector.httpd.*;
 import moe.yushi.authlibinjector.transform.ClassTransformer;
@@ -76,6 +77,19 @@ public final class MultiYggdrasilInjector {
             sourceList.append(source.getName());
         }
         log("INFO", "Loaded " + sources.size() + " source(s) in priority order: " + sourceList);
+
+        // The game side waits gameTimeoutMs for the local proxy; what the proxy does upstream
+        // (one bounded request per source) has to fit in there
+        int gameTimeoutMs = settings.getGameTimeoutMs() > 0
+                ? settings.getGameTimeoutMs()
+                : AuthlibTimeoutTransformUnit.AUTHLIB_TIMEOUT_MS;
+        int worstCaseMs = settings.getConnectTimeoutMs() + settings.getReadTimeoutMs();
+        if (worstCaseMs + 1000 > gameTimeoutMs) {
+            log("WARNING", "connectTimeoutMs + readTimeoutMs (" + worstCaseMs
+                    + "ms) leaves no room under the game-side timeout (" + gameTimeoutMs
+                    + "ms): lookups on a slow source will fail on the game side."
+                    + " Raise gameTimeoutMs or lower the upstream timeouts.");
+        }
 
         SourceRouter router = new SourceRouter(sources, settings);
         MultiSourceURLRedirector redirector = new MultiSourceURLRedirector(sources.get(0));
@@ -161,6 +175,11 @@ public final class MultiYggdrasilInjector {
         // skin hosts (skin.mualliance.ltd, littleskin.cn, etc.) are never
         // rejected regardless of authlib version.
         transformer.units.add(new UnpackTexturesTransformUnit());
+        // Give authlib room to wait for the local proxy (its own 5s is too tight for
+        // consulting several sources); 0 in the config keeps authlib's value
+        if (settings.getGameTimeoutMs() > 0) {
+            transformer.units.add(new AuthlibTimeoutTransformUnit(settings.getGameTimeoutMs()));
+        }
 
         // Yggdrasil key patching (isSignatureValid → always true for recognized keys)
         transformer.units.add(new YggdrasilKeyTransformUnit());
