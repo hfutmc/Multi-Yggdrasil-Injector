@@ -142,6 +142,46 @@ class MultiSourceSessionFilterTest {
         assertEquals(204, hasJoined(router, true, "nobody").status);
     }
 
+    /** A join request as the game posts it, for the player {@code name} of the fake "{@code skin}"/"{@code mojang}". */
+    private static String joinBody(String owner, String name) {
+        String id = owner == null ? "00000000-0000-0000-0000-000000000000" : uuidOf(owner, name);
+        return "{\"accessToken\":\"token\",\"selectedProfile\":{\"id\":\"" + id + "\",\"name\":\"" + name
+                + "\"},\"serverId\":\"x\"}";
+    }
+
+    private Reply join(SourceRouter router, String owner, String name) throws IOException {
+        MultiSourceSessionFilter filter = new MultiSourceSessionFilter(router, true);
+        // the join goes to the session host (and has since authlib 1.5.21), not to the auth server
+        return new Reply(filter.handle(null, "sessionserver.mojang.com", "/session/minecraft/join",
+                FakeSession.post(joinBody(owner, name))).get());
+    }
+
+    @Test
+    void joinEndsAtTheSourceThePlayersTokenBelongsTo() throws IOException {
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+
+        Reply reply = join(router, "skin", "skinAlice");
+
+        assertEquals(204, reply.status);
+        assertEquals(1, mojang.requests.get(), "Mojang has priority: the token might be one of its own");
+        assertEquals(1, skin.requests.get(), "... it is not, so LittleSkin gets the join");
+    }
+
+    @Test
+    void joinOfAPlayerOfTheFirstSourceStopsThere() throws IOException {
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+
+        assertEquals(204, join(router, "mojang", "mojangAlice").status);
+        assertEquals(0, skin.requests.get(), "a join has a side effect upstream: only the source that accepts sees it");
+    }
+
+    @Test
+    void joinThatNoSourceAcceptsIsRefused() throws IOException {
+        SourceRouter router = new SourceRouter(sources(), timeouts(300, 5000));
+
+        assertEquals(403, join(router, null, "nobody").status);
+    }
+
     @Test
     void withSkinRestoreOffTheOriginalTexturesArePassedThrough() throws Exception {
         skin.skinUrl = "https://littleskin.cn/skinlib/texture/off.png";
