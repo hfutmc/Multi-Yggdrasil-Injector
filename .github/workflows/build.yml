@@ -1,0 +1,67 @@
+name: Build
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  AUTHLIB_INJECTOR_VERSION: "1.2.8"
+  # SHA-256 of that release's jar on github.com/yushijinhun/authlib-injector
+  AUTHLIB_INJECTOR_SHA256: 9c7f4343e6c82034958ffb48c14a2cb0c85928be7283103ce17da00c6d5a7b10
+
+jobs:
+  build:
+    name: Test and build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # pull requests from forks cannot write to the cache
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Use the official Gradle distribution
+        # The wrapper in the repository downloads from the Aliyun mirror: services.gradle.org
+        # is out of reach from China, and the mirror is the slow way round from here. The
+        # mirror keeps every version in a v<x.y.z>/ directory of its own; the official
+        # server has the archives directly under distributions/.
+        run: |
+          sed -i -E 's#mirrors\.aliyun\.com/gradle/distributions/v[0-9][0-9.]*/#services.gradle.org/distributions/#' gradle/wrapper/gradle-wrapper.properties
+          # prints the URL, and fails the step when the line above did not match
+          grep '^distributionUrl=.*services\.gradle\.org/distributions/gradle-[0-9]' gradle/wrapper/gradle-wrapper.properties
+
+      - name: Fetch authlib-injector
+        # libs/ is not in the repository: the build needs the official release jar
+        run: |
+          mkdir -p libs
+          jar="libs/authlib-injector-${AUTHLIB_INJECTOR_VERSION}.jar"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$jar" \
+            "https://github.com/yushijinhun/authlib-injector/releases/download/v${AUTHLIB_INJECTOR_VERSION}/authlib-injector-${AUTHLIB_INJECTOR_VERSION}.jar"
+          echo "${AUTHLIB_INJECTOR_SHA256}  ${jar}" | sha256sum -c -
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Test and build
+        run: ./gradlew test shadowJar --no-daemon
+
+      - name: Upload the jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiYggdrasilInjector-${{ github.sha }}
+          path: build/libs/*.jar
+          if-no-files-found: error
