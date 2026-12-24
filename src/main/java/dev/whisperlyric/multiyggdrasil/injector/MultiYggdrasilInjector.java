@@ -88,8 +88,8 @@ public final class MultiYggdrasilInjector {
         // 1. Multi-source session filter: hasJoined & join across all sources
         filters.add(new MultiSourceSessionFilter(router, settings.isSkinRestore()));
 
-        // 2. Multi-source profile query: query ALL sources, merge properties
-        filters.add(new MultiSourceQueryProfileFilter(sources));
+        // 2. Multi-source profile query
+        filters.add(new MultiSourceQueryProfileFilter(router));
 
         // 3. Multi-source UUID query: query ALL sources, merge results
         filters.add(new MultiSourceQueryUUIDsFilter(sources));

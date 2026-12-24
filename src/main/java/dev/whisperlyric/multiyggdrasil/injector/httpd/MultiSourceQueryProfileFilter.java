@@ -3,14 +3,12 @@ package dev.whisperlyric.multiyggdrasil.injector.httpd;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static moe.yushi.authlibinjector.util.UUIDUtils.toUnsignedUUID;
 
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URI;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -27,15 +25,13 @@ import moe.yushi.authlibinjector.internal.fi.iki.elonen.Status;
 import moe.yushi.authlibinjector.internal.org.json.simple.JSONArray;
 import moe.yushi.authlibinjector.internal.org.json.simple.JSONObject;
 import moe.yushi.authlibinjector.internal.org.json.simple.parser.JSONParser;
+import moe.yushi.authlibinjector.internal.org.json.simple.parser.ParseException;
 import moe.yushi.authlibinjector.yggdrasil.GameProfile;
 import moe.yushi.authlibinjector.yggdrasil.GameProfile.PropertyValue;
-import moe.yushi.authlibinjector.yggdrasil.YggdrasilAPIProvider;
-import moe.yushi.authlibinjector.yggdrasil.YggdrasilClient;
 import moe.yushi.authlibinjector.yggdrasil.YggdrasilResponseBuilder;
 
 /**
- * Multi-source profile query filter that queries ALL configured Yggdrasil sources
- * and merges the properties.
+ * Multi-source profile query filter, routed through {@link SourceRouter}.
  * <p>
  * Handles both the legacy sessionserver.mojang.com path (Yggdrasil format response)
  * and the modern api.minecraftservices.com path (Mojang services format response).
@@ -47,10 +43,12 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
     private static final Pattern SERVICES_PATH_REGEX =
         Pattern.compile("^/minecraft/profile/(?<uuid>[0-9a-f]{32})$");
 
-    private final List<BaseYggdrasilSource> sources;
+    private final SourceRouter router;
+    private final UpstreamClient http;
 
-    public MultiSourceQueryProfileFilter(List<BaseYggdrasilSource> sources) {
-        this.sources = sources;
+    public MultiSourceQueryProfileFilter(SourceRouter router) {
+        this.router = router;
+        this.http = router.getHttp();
     }
 
     @Override
@@ -63,13 +61,8 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
     public Optional<Response> handle(URLProcessor urlProcessor, String domain, String path, IHTTPSession session) {
         boolean isServicesApi = domain.equals("api.minecraftservices.com");
 
-        Matcher matcher;
-        if (isServicesApi) {
-            matcher = SERVICES_PATH_REGEX.matcher(path);
-        } else {
-            matcher = SESSION_PATH_REGEX.matcher(path);
-        }
-        if (!matcher.find()) {
+        Matcher matcher = (isServicesApi ? SERVICES_PATH_REGEX : SESSION_PATH_REGEX).matcher(path);
+        if (!matcher.find() || !session.getMethod().equals("GET")) {
             return Optional.empty();
         }
 
@@ -86,7 +79,7 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
             withSignature = true;
         }
 
-        MultiYggdrasilInjector.log("INFO",
+        MultiYggdrasilInjector.log("DEBUG",
             "Profile query: domain=" + domain + " uuid=" + uuid + " services=" + isServicesApi);
 
         if (isServicesApi) {
@@ -99,114 +92,161 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
     // ── Legacy session API path: return Yggdrasil format ──
 
     private Optional<Response> handleSessionApi(UUID uuid, boolean withSignature) {
-        GameProfile merged = null;
-        for (BaseYggdrasilSource source : sources) {
-            YggdrasilClient client = clientFor(source);
-            try {
-                Optional<GameProfile> result = client.queryProfile(uuid, withSignature);
-                if (result.isPresent()) {
-                    GameProfile profile = result.get();
-                    MultiYggdrasilInjector.log("INFO",
-                            "Profile session OK [" + source.getName() + "] uuid=" + uuid);
-                    if (merged == null) {
-                        merged = profile;
-                    } else {
-                        for (Map.Entry<String, PropertyValue> entry : profile.properties.entrySet()) {
-                            if (!merged.properties.containsKey(entry.getKey())) {
-                                merged.properties.put(entry.getKey(), entry.getValue());
-                            }
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                MultiYggdrasilInjector.log("WARNING",
-                        "Profile query [" + uuid + "] error [" + source.getName() + "]: " + e.getMessage());
-            }
+        SourceRouter.Result<JSONObject> result = router.lookup(SourceRouter.uuidKey(uuid), true,
+                source -> queryProfile(source, uuid, withSignature));
+
+        Optional<JSONObject> profile = result.value();
+        if (!profile.isPresent()) {
+            return Optional.of(Response.newFixedLength(
+                    result.isComplete() ? Status.NO_CONTENT : Status.SERVICE_UNAVAILABLE, null, null));
         }
 
-        if (merged != null) {
-            boolean hasTex = merged.properties != null && merged.properties.containsKey("textures");
-            MultiYggdrasilInjector.log("INFO",
-                    "Profile session MERGED uuid=" + uuid
-                    + " name=" + merged.name + " hasTextures=" + hasTex);
-            return Optional.of(Response.newFixedLength(Status.OK, null,
-                    YggdrasilResponseBuilder.queryProfile(merged, withSignature)));
-        }
-        return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
+        MultiYggdrasilInjector.log("INFO",
+                "Profile session OK uuid=" + uuid + " name=" + profile.get().get("name")
+                + " hasTextures=" + hasTextures(profile.get()));
+        return Optional.of(Response.newFixedLength(Status.OK, null,
+                YggdrasilResponseBuilder.queryProfile(toGameProfile(profile.get()), withSignature)));
     }
 
     // ── Modern services API path: query Yggdrasil profile, convert to Mojang format ──
 
     private Optional<Response> handleServicesApi(UUID uuid) {
-        String uuidStr = uuid.toString();
-        String name = null;
+        SourceRouter.Result<JSONObject> result = router.lookup(SourceRouter.uuidKey(uuid), true,
+                source -> queryProfile(source, uuid, true));
+
+        Optional<JSONObject> profile = result.value();
+        if (!profile.isPresent()) {
+            return Optional.of(Response.newFixedLength(
+                    result.isComplete() ? Status.NO_CONTENT : Status.SERVICE_UNAVAILABLE, null, null));
+        }
+
         List<SkinEntry> skins = new ArrayList<>();
         List<CapeEntry> capes = new ArrayList<>();
-        Set<String> seenSkinUrls = new LinkedHashSet<>();
-        Set<String> seenCapeUrls = new LinkedHashSet<>();
+        collectTextures(profile.get(), skins, capes);
 
-        for (BaseYggdrasilSource source : sources) {
-            String profileUrl = source.getSessionRoot() + "/session/minecraft/profile/" + toUnsignedUUID(uuid);
-            try {
-                JSONObject yggResponse = httpGetJson(profileUrl);
-                if (yggResponse == null || !yggResponse.containsKey("id")) {
-                    continue;
-                }
+        MultiYggdrasilInjector.log("INFO",
+                "Profile services OK uuid=" + uuid + " name=" + profile.get().get("name")
+                + " skins=" + skins.size() + " capes=" + capes.size());
+        return Optional.of(Response.newFixedLength(Status.OK, null,
+                buildServicesResponse(uuid.toString(), (String) profile.get().get("name"), skins, capes)));
+    }
 
-                if (name == null) {
-                    name = (String) yggResponse.get("name");
-                }
+    /**
+     * Queries one source's session API for the profile.
+     * A match is the parsed Yggdrasil JSON; the player is known by UUID, so only one source
+     * can answer for it and "not found" from the remembered source is final.
+     */
+    private SourceRouter.Answer<JSONObject> queryProfile(BaseYggdrasilSource source, UUID uuid, boolean withSignature)
+            throws IOException {
+        String url = source.getSessionRoot() + "/session/minecraft/profile/" + toUnsignedUUID(uuid);
+        if (withSignature) {
+            url += "?unsigned=false";
+        }
+        UpstreamClient.Result response = http.get(url);
+        if (response.status == 204 || response.status == 404) {
+            return SourceRouter.Answer.notFound();
+        }
+        if (response.status != 200) {
+            MultiYggdrasilInjector.log("WARNING", "Profile query [" + uuid + "] on [" + source.getName()
+                    + "] returned HTTP " + response.status);
+            return SourceRouter.Answer.invalid();
+        }
+        try {
+            JSONObject json = (JSONObject) new JSONParser().parse(response.body);
+            if (json.get("id") == null) {
+                return SourceRouter.Answer.notFound();
+            }
+            return SourceRouter.Answer.found(json);
+        } catch (ParseException | RuntimeException e) {
+            MultiYggdrasilInjector.log("WARNING", "Profile query [" + uuid + "] on [" + source.getName()
+                    + "] returned malformed data: " + e.getMessage());
+            return SourceRouter.Answer.invalid();
+        }
+    }
 
-                JSONArray properties = (JSONArray) yggResponse.get("properties");
-                if (properties == null) continue;
-
-                for (Object pObj : properties) {
-                    JSONObject prop = (JSONObject) pObj;
-                    if (!"textures".equals(prop.get("name"))) continue;
-                    String value = (String) prop.get("value");
-                    if (value == null) continue;
-
-                    JSONObject textures = parseTexturesJson(value);
-                    if (textures == null) continue;
-                    JSONObject texturesObj = (JSONObject) textures.get("textures");
-                    if (texturesObj == null) continue;
-
-                    // SKIN
-                    JSONObject skin = (JSONObject) texturesObj.get("SKIN");
-                    if (skin != null) {
-                        String skinUrl = (String) skin.get("url");
-                        if (skinUrl != null && seenSkinUrls.add(skinUrl)) {
-                            JSONObject meta = (JSONObject) skin.get("metadata");
-                            String variant = (meta != null && "slim".equals(meta.get("model"))) ? "SLIM" : "CLASSIC";
-                            skins.add(new SkinEntry(skinUrl, variant));
-                        }
-                    }
-
-                    // CAPE
-                    JSONObject cape = (JSONObject) texturesObj.get("CAPE");
-                    if (cape != null) {
-                        String capeUrl = (String) cape.get("url");
-                        if (capeUrl != null && seenCapeUrls.add(capeUrl)) {
-                            capes.add(new CapeEntry(capeUrl));
-                        }
-                    }
-                }
-
-                MultiYggdrasilInjector.log("INFO",
-                        "Profile services OK [" + source.getName() + "] uuid=" + uuid
-                            + " skins=" + skins.size() + " capes=" + capes.size());
-            } catch (Exception e) {
-                MultiYggdrasilInjector.log("WARNING",
-                        "Profile services query [" + uuid + "] error [" + source.getName() + "]: " + e.getMessage());
+    private static GameProfile toGameProfile(JSONObject json) {
+        GameProfile profile = new GameProfile();
+        profile.id = parseUuid((String) json.get("id"));
+        profile.name = (String) json.get("name");
+        profile.properties = new LinkedHashMap<>();
+        JSONArray properties = (JSONArray) json.get("properties");
+        if (properties != null) {
+            for (Object obj : properties) {
+                JSONObject property = (JSONObject) obj;
+                PropertyValue value = new PropertyValue();
+                value.value = (String) property.get("value");
+                value.signature = (String) property.get("signature");
+                profile.properties.put((String) property.get("name"), value);
             }
         }
+        return profile;
+    }
 
-        if (name == null) {
-            return Optional.of(Response.newFixedLength(Status.NO_CONTENT, null, null));
+    private static UUID parseUuid(String id) {
+        String raw = id.trim();
+        return raw.length() == 36 ? UUID.fromString(raw) : moe.yushi.authlibinjector.util.UUIDUtils.fromUnsignedUUID(raw);
+    }
+
+    private static boolean hasTextures(JSONObject profile) {
+        JSONArray properties = (JSONArray) profile.get("properties");
+        if (properties == null) {
+            return false;
         }
+        for (Object obj : properties) {
+            if ("textures".equals(((JSONObject) obj).get("name"))) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-        return Optional.of(Response.newFixedLength(Status.OK, null,
-                buildServicesResponse(uuidStr, name, skins, capes)));
+    /** Reads the skins and capes out of a Yggdrasil profile's textures properties. */
+    private static void collectTextures(JSONObject profile, List<SkinEntry> skins, List<CapeEntry> capes) {
+        Set<String> seenSkinUrls = new LinkedHashSet<>();
+        Set<String> seenCapeUrls = new LinkedHashSet<>();
+        JSONArray properties = (JSONArray) profile.get("properties");
+        if (properties == null) {
+            return;
+        }
+        for (Object obj : properties) {
+            JSONObject property = (JSONObject) obj;
+            if (!"textures".equals(property.get("name"))) {
+                continue;
+            }
+            String value = (String) property.get("value");
+            if (value == null) {
+                continue;
+            }
+
+            JSONObject textures = parseTexturesJson(value);
+            if (textures == null) {
+                continue;
+            }
+            JSONObject texturesObj = (JSONObject) textures.get("textures");
+            if (texturesObj == null) {
+                continue;
+            }
+
+            // SKIN
+            JSONObject skin = (JSONObject) texturesObj.get("SKIN");
+            if (skin != null) {
+                String skinUrl = (String) skin.get("url");
+                if (skinUrl != null && seenSkinUrls.add(skinUrl)) {
+                    JSONObject meta = (JSONObject) skin.get("metadata");
+                    String variant = (meta != null && "slim".equals(meta.get("model"))) ? "SLIM" : "CLASSIC";
+                    skins.add(new SkinEntry(skinUrl, variant));
+                }
+            }
+
+            // CAPE
+            JSONObject cape = (JSONObject) texturesObj.get("CAPE");
+            if (cape != null) {
+                String capeUrl = (String) cape.get("url");
+                if (capeUrl != null && seenCapeUrls.add(capeUrl)) {
+                    capes.add(new CapeEntry(capeUrl));
+                }
+            }
+        }
     }
 
     private static String buildServicesResponse(String uuidStr, String name,
@@ -251,42 +291,6 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
                 hash);
     }
 
-    // ── Yggdrasil client (for session path) ──
-
-    private static YggdrasilClient clientFor(BaseYggdrasilSource source) {
-        return new YggdrasilClient(new YggdrasilAPIProvider() {
-            @Override
-            public String queryUUIDsByNames() {
-                return source.getProfilesRoot() + "/minecraft";
-            }
-
-            @Override
-            public String queryProfile(UUID uuid) {
-                return source.getSessionRoot() + "/session/minecraft/profile/" + toUnsignedUUID(uuid);
-            }
-        });
-    }
-
-    // ── HTTP helpers ──
-
-    private static JSONObject httpGetJson(String urlStr) {
-        try {
-            HttpURLConnection conn = (HttpURLConnection) new URI(urlStr).toURL().openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            if (conn.getResponseCode() != 200) {
-                conn.disconnect();
-                return null;
-            }
-            try (InputStream in = conn.getInputStream()) {
-                return (JSONObject) new JSONParser().parse(new String(readAllBytes(in), UTF_8));
-            }
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     private static JSONObject parseTexturesJson(String base64Value) {
         try {
             String json = new String(Base64.getDecoder().decode(base64Value), UTF_8);
@@ -294,23 +298,6 @@ public class MultiSourceQueryProfileFilter implements URLFilter {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    private static byte[] readAllBytes(InputStream in) throws java.io.IOException {
-        byte[] buf = new byte[8192];
-        int total = 0;
-        int n;
-        while ((n = in.read(buf, total, buf.length - total)) > 0) {
-            total += n;
-            if (total == buf.length) {
-                byte[] newBuf = new byte[buf.length * 2];
-                System.arraycopy(buf, 0, newBuf, 0, total);
-                buf = newBuf;
-            }
-        }
-        byte[] result = new byte[total];
-        System.arraycopy(buf, 0, result, 0, total);
-        return result;
     }
 
     // ── Data classes ──
