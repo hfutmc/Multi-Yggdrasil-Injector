@@ -24,6 +24,13 @@ public class MultiSourceURLRedirector implements URLRedirector {
         domainMapping.put("api.minecraftservices.com", firstSource.getServicesRoot());
     }
 
+    /**
+     * Whether requests to the domain would be redirected to the first source.
+     */
+    public boolean maps(String domain) {
+        return redirect(domain, "/").isPresent();
+    }
+
     @Override
     public Optional<String> redirect(String domain, String path) {
         String baseUrl = domainMapping.get(domain);
