@@ -40,6 +40,8 @@ dependencies {
     compileOnly 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
     velocityImplementation 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
+    // Gradle 9+ no longer puts the launcher on the test runtime classpath by itself
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 // Main source: Java 8 bytecode (compatible with Java 8+ VMs)
