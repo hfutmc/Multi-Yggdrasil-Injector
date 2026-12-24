@@ -8,6 +8,7 @@ import java.io.PrintWriter;
 import java.lang.instrument.Instrumentation;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PublicKey;
@@ -60,7 +61,7 @@ public final class MultiYggdrasilInjector {
         log("INFO", "MultiYggdrasil Injector starting with authlib-injector backend...");
 
         // Load MultiYggdrasil config
-        YggdrasilConfig config = YggdrasilConfig.load();
+        YggdrasilConfig config = loadConfig();
         List<BaseYggdrasilSource> sources = config.getSources();
         log("INFO", "Successfully loaded " + sources.size() + " sources from config");
 
@@ -170,6 +171,16 @@ public final class MultiYggdrasilInjector {
         log("INFO", "Proxy listening on 127.0.0.1:" + port);
 
         log("INFO", "MultiYggdrasil Injector initialized successfully");
+    }
+
+    private static YggdrasilConfig loadConfig() {
+        Path configPath = YggdrasilConfig.getConfigPath();
+        try {
+            return YggdrasilConfig.load();
+        } catch (IOException | IllegalArgumentException e) {
+            log("ERROR", "Cannot load " + configPath + ": " + e.getMessage());
+            throw new IllegalStateException("Cannot load " + configPath + ": " + e.getMessage(), e);
+        }
     }
 
     private static String getProxyPort() {
