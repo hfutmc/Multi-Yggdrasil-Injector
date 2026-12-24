@@ -21,6 +21,7 @@ import java.util.List;
 
 import dev.whisperlyric.multiyggdrasil.injector.config.BaseYggdrasilSource;
 import dev.whisperlyric.multiyggdrasil.injector.config.YggdrasilConfig;
+import dev.whisperlyric.multiyggdrasil.injector.httpd.FallbackProxyFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryProfileFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceQueryUUIDsFilter;
 import dev.whisperlyric.multiyggdrasil.injector.httpd.MultiSourceSessionFilter;
@@ -65,6 +66,8 @@ public final class MultiYggdrasilInjector {
         List<BaseYggdrasilSource> sources = config.getSources();
         log("INFO", "Successfully loaded " + sources.size() + " sources from config");
 
+        MultiSourceURLRedirector redirector = new MultiSourceURLRedirector(sources.get(0));
+
         // Build the URLFilter chain:
         // Our multi-source filters go FIRST (they check specific paths),
         // then authlib-injector's original filters handle the rest.
@@ -90,6 +93,11 @@ public final class MultiYggdrasilInjector {
 
         // 7. Discovery filter (hardcoded Mojang discovery JSON, transformed locally)
         filters.add(new DiscoveryFilter());
+
+        // 8. Everything the filters above don't recognise goes to the first source, with
+        // timeouts. Must stay last: it keeps such requests away from URLProcessor's own
+        // reverse proxy, which waits on the upstream without any timeout.
+        filters.add(new FallbackProxyFilter(redirector, config.getSettings()));
 
         // Add Mojang public key to YggdrasilKeyTransformUnit so PublickeysFilter
         // returns non-empty keys for MC 1.21's YggdrasilServicesKeyInfo
@@ -125,8 +133,6 @@ public final class MultiYggdrasilInjector {
             }
         }
 
-        // Create URL processor with our redirector (first source used for fallback)
-        MultiSourceURLRedirector redirector = new MultiSourceURLRedirector(sources.get(0));
         urlProcessor = new URLProcessor(filters, redirector);
 
         // Build the ClassTransformer with authlib-injector's transform units
