@@ -91,8 +91,8 @@ public final class MultiYggdrasilInjector {
         // 2. Multi-source profile query
         filters.add(new MultiSourceQueryProfileFilter(router));
 
-        // 3. Multi-source UUID query: query ALL sources, merge results
-        filters.add(new MultiSourceQueryUUIDsFilter(sources));
+        // 3. Multi-source name → UUID query
+        filters.add(new MultiSourceQueryUUIDsFilter(router));
 
         // 4. authlib-injector's AntiFeatures filter (MC telemetry, etc.)
         filters.add(new AntiFeaturesFilter());
