@@ -64,6 +64,9 @@ tasks.named('compileVelocityJava', JavaCompile) {
 version = project_version
 
 processResources {
+    // The values given to expand() are not inputs of the task: without this line, a jar
+    // built in an existing build directory kept the old version in velocity-plugin.json
+    inputs.property('version', project.version.toString())
     filesMatching('velocity-plugin.json') {
         expand(version: project.version.toString())
     }
