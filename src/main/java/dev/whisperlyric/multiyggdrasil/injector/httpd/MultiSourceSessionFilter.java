@@ -55,14 +55,16 @@ public class MultiSourceSessionFilter implements URLFilter {
 
     @Override
     public Optional<Response> handle(URLProcessor urlProcessor, String domain, String path, IHTTPSession session) {
-        if (domain.equals("sessionserver.mojang.com")) {
-            if (HASJOINED_PATH.matcher(path).find() && session.getMethod().equals("GET")) {
-                return handleHasJoined(session);
-            }
-        } else if (domain.equals("authserver.mojang.com")) {
-            if (JOIN_PATH.matcher(path).find() && session.getMethod().equals("POST")) {
-                return handleJoin(session);
-            }
+        // The join request is posted to the session host, and has been since authlib 1.5.21
+        // (MC 1.7.10). authserver.mojang.com is the host of the login API; its join path is
+        // accepted too, should a fork post the join there.
+        if (session.getMethod().equals("POST") && JOIN_PATH.matcher(path).find()
+                && (domain.equals("sessionserver.mojang.com") || domain.equals("authserver.mojang.com"))) {
+            return handleJoin(session);
+        }
+        if (domain.equals("sessionserver.mojang.com") && session.getMethod().equals("GET")
+                && HASJOINED_PATH.matcher(path).find()) {
+            return handleHasJoined(session);
         }
         return Optional.empty();
     }
